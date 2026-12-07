@@ -262,15 +262,15 @@ if (typeof window !== 'undefined') {
 const root = ReactDOM.createRoot(rootElement);
 root.render(
   <React.StrictMode>
-    <AuthProvider>
-      <DataProvider>
-        <NotificationProvider>
-          <BrowserRouter>
+    <BrowserRouter>
+      <AuthProvider>
+        <DataProvider>
+          <NotificationProvider>
             <App />
             <Toaster position="top-right" />
-          </BrowserRouter>
-        </NotificationProvider>
-      </DataProvider>
-    </AuthProvider>
+          </NotificationProvider>
+        </DataProvider>
+      </AuthProvider>
+    </BrowserRouter>
   </React.StrictMode>
 );
