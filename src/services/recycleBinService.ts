@@ -7,6 +7,7 @@ import { db, auth, functions } from '../firebase/config';
 import { SETTINGS_COLLECTION } from './adminService';
 import { Site } from '../../types';
 import { resolveEmployeeDoc } from './employeeService';
+import { invalidateConfigCache } from './configCache';
 
 export type RecycleBinItemType = 'SITE' | 'STAFF' | 'EMPLOYEE' | 'SUBMISSION' | 'INVITE' | 'ROLE' | 'VACANCY' | 'DESIGNATION';
 
@@ -133,6 +134,10 @@ export async function restoreFromRecycleBin(
     );
     const res = await fn({ recycleBinItemId, restoreSiteLinks });
     if (res.data && res.data.success) {
+      invalidateConfigCache('sites');
+      invalidateConfigCache('staff_accounts');
+      invalidateConfigCache('roles');
+      invalidateConfigCache('portal_config');
       return res.data;
     }
     throw new Error(res.data?.message || 'Restore failed on server.');

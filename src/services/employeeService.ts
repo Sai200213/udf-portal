@@ -23,6 +23,8 @@ import {
     increment,
     arrayUnion
 } from 'firebase/firestore';
+import { getSites } from './siteService';
+import { getFormSectionsOnce } from './adminService';
 import log from "@/src/utils/logger";
 import { db, auth, ensureAuthenticated, functions } from '../firebase/config';
 import {
@@ -103,7 +105,7 @@ export const resolveEmployeeDoc = async (idOrEmployeeId: string): Promise<{ ref:
             const doc0 = snapUid.docs[0];
             return { ref: doc0.ref, snap: doc0, data: { id: doc0.id, ...doc0.data() } as unknown as FirestoreEmployee };
         }
-    } catch {}
+    } catch { }
 
     // 6. Query by linkedUid (UDF-AUD-120)
     try {
@@ -113,15 +115,16 @@ export const resolveEmployeeDoc = async (idOrEmployeeId: string): Promise<{ ref:
             const doc0 = snapLinked.docs[0];
             return { ref: doc0.ref, snap: doc0, data: { id: doc0.id, ...doc0.data() } as unknown as FirestoreEmployee };
         }
-    } catch {}
+    } catch { }
 
     return null;
 };
 
 // --- Draft Submissions ---
 
-export const subscribeToDrafts = (onUpdate: (drafts: DraftSubmission[]) => void) => {
-    return onSnapshot(collection(db, DRAFTS_COLLECTION), (snapshot) => {
+export const subscribeToDrafts = (onUpdate: (drafts: DraftSubmission[]) => void, maxDrafts: number = 100) => {
+    const q = query(collection(db, DRAFTS_COLLECTION), orderBy('lastUpdated', 'desc'), limit(maxDrafts));
+    return onSnapshot(q, (snapshot) => {
         const drafts = snapshot.docs.map(doc => ({
             id: doc.id,
             ...doc.data()
@@ -237,7 +240,7 @@ export const getDraftByUser = async (uid: string, email?: string | null): Promis
                 if (subCheck.exists()) {
                     const subData = subCheck.data();
                     if (subData.status !== 'Rejected' && subData.status !== 'Deleted' && !subData.deletedAt) {
-                        try { await deleteDoc(doc(db, DRAFTS_COLLECTION, candidate.id)); } catch(e) {}
+                        try { await deleteDoc(doc(db, DRAFTS_COLLECTION, candidate.id)); } catch (e) { }
                         return null;
                     }
                 }
@@ -255,7 +258,7 @@ export const getDraftByUser = async (uid: string, email?: string | null): Promis
                 if (subCheck.exists()) {
                     const subData = subCheck.data();
                     if (subData.status !== 'Rejected' && subData.status !== 'Deleted' && !subData.deletedAt) {
-                        try { await deleteDoc(doc(db, DRAFTS_COLLECTION, candidate.id)); } catch(e) {}
+                        try { await deleteDoc(doc(db, DRAFTS_COLLECTION, candidate.id)); } catch (e) { }
                         return null;
                     }
                 }
@@ -330,7 +333,7 @@ export const deleteDraftSubmission = async (draftId: string) => {
         const data = draftSnap.data() as DraftSubmission;
         // Delete Firestore document
         await deleteDoc(draftRef);
-        
+
         // Safeguard check: NEVER delete storage if applicant is in pending submissions or active employees!
         const isLive = await isOwnerAnActiveEmployee(data.ownerUid, draftId);
         if (!isLive) {
@@ -374,8 +377,9 @@ const DISCIPLINARY_COL = 'disciplinary_actions';
 const NOTIFICATIONS_COL = 'notifications';
 const LEAVE_BALANCES_COL = 'leave_balances';
 
-export const getEmployees = async () => {
-    const querySnapshot = await getDocs(collection(db, EMPLOYEES_COLLECTION));
+export const getEmployees = async (limitCount: number = 500) => {
+    const q = query(collection(db, EMPLOYEES_COLLECTION), limit(limitCount));
+    const querySnapshot = await getDocs(q);
     return querySnapshot.docs.map(doc => {
         const data = doc.data();
         return {
@@ -522,7 +526,7 @@ export const getEmployeeById = async (id: string) => {
             const d = empQSnap.docs[0];
             return { id: d.id, ...d.data() };
         }
-    } catch (_) {}
+    } catch (_) { }
 
     // 3. Direct doc lookup in onboarding_submissions
     let subRef = doc(db, SUBMISSIONS_COLLECTION, cleanId);
@@ -541,7 +545,7 @@ export const getEmployeeById = async (id: string) => {
             const sData = d.data();
             return { id: d.id, ...sData, employeeId: sData.employeeId || d.id };
         }
-    } catch (_) {}
+    } catch (_) { }
 
     // 5. Query submissions by temporaryId == cleanId
     try {
@@ -552,7 +556,7 @@ export const getEmployeeById = async (id: string) => {
             const sData = d.data();
             return { id: d.id, ...sData, employeeId: sData.employeeId || d.id };
         }
-    } catch (_) {}
+    } catch (_) { }
 
     return null;
 };
@@ -575,7 +579,7 @@ const getNextSubmissionId = async (): Promise<string> => {
         const randBuf = new Uint32Array(2);
         crypto.getRandomValues(randBuf);
         const baseToken = (randBuf[0].toString(36) + randBuf[1].toString(36)).replace(/[^a-zA-Z0-9]/g, '').slice(0, 6).toUpperCase();
-        
+
         // Calculate weighted check digit using entropy matrix
         const checkSum = Array.from(baseToken).reduce((acc, char, idx) => {
             return acc + (char.charCodeAt(0) * (ENTROPY_WEIGHTS[idx % ENTROPY_WEIGHTS.length] || 1));
@@ -860,9 +864,9 @@ export const submitEmployeeForm = async (
         for (const fieldId of fileFieldIds) {
             const value = formData[fieldId];
             if (value) {
-                const isAlreadyUploaded = (typeof value === 'string' && value.trim() !== '') || 
+                const isAlreadyUploaded = (typeof value === 'string' && value.trim() !== '') ||
                     (typeof value === 'object' && value !== null && 'storagePath' in value);
-                
+
                 if (isAlreadyUploaded && !(value instanceof File)) {
                     onProgress?.(fieldId, 'done', 100);
                 } else {
@@ -902,7 +906,7 @@ export const submitEmployeeForm = async (
                                 submissionId
                             );
                             log.log(`[STORAGE] ✅ Uploaded ${value.name} to Firebase Storage.`);
-                            
+
                             // Save with empty driveUrl initially (will be backfilled by background task)
                             processedFormData[key] = {
                                 storagePath: firebaseUrl,
@@ -1023,7 +1027,7 @@ export const submitEmployeeForm = async (
                 submission.isDefaultPassword = true;
             }
         }
-        
+
         // Also capture the actual Google email if available in the current auth context
         if (linkedUid && auth.currentUser?.email) {
             submission.linkedGoogleEmail = auth.currentUser.email;
@@ -1136,7 +1140,7 @@ export const syncSubmissionToGoogleForm = async (submissionId: string): Promise<
                 googleFormSyncStatus: 'failed',
                 googleFormSyncError: serverErr?.message || 'Server sync failed'
             });
-        } catch (_) {}
+        } catch (_) { }
         return { success: false, error: serverErr?.message || 'Server sync failed' };
     }
 };
@@ -1242,19 +1246,16 @@ export const getPaginatedSubmissions = async (
             } as any;
         });
 
-        // 1. Verify Site Filter against cached site ID/name map
+        // 1. Verify Site Filter against shared cached site ID/name map (COST-02)
         if (hasSiteFilter) {
             let sitesList: { id: string; name: string }[] = [];
             if (_sitesListCache && (Date.now() - _sitesListCache.ts < 60000)) {
                 sitesList = _sitesListCache.list;
             } else {
                 try {
-                    const sitesSnap = await getDoc(doc(db, 'settings', 'sites'));
-                    if (sitesSnap.exists()) {
-                        const rawSites = (sitesSnap.data()?.sites as any[]) || [];
-                        sitesList = rawSites.map(s => ({ id: s.id, name: s.name || '' }));
-                        _sitesListCache = { ts: Date.now(), list: sitesList };
-                    }
+                    const rawSites = await getSites();
+                    sitesList = rawSites.map((s: any) => ({ id: s.id, name: s.name || '' }));
+                    _sitesListCache = { ts: Date.now(), list: sitesList };
                 } catch (e) {
                     console.warn("Failed to load sites setting:", e);
                 }
@@ -1916,7 +1917,7 @@ export const updateSubmissionStatus = async (
             }
             const oldStoragePath = `onboarding/${detectedFolder}`;
             const newStoragePath = `employees/${submissionId}/joining`;
-            
+
             // Logically update the formData with new storage paths
             const updatedProfileData = { ...data.formData };
             Object.keys(updatedProfileData).forEach(key => {
@@ -2069,7 +2070,7 @@ export const updateSubmissionStatus = async (
                         }
                     }
                     if (legacySnap.exists()) {
-                        approvalBatch.update(targetLegacyRef, { 
+                        approvalBatch.update(targetLegacyRef, {
                             status: 'Finalized',
                             finalEmployeeId: empId,
                             linkedUid: data.linkedUid || '',
@@ -2128,13 +2129,13 @@ export const updateSubmissionStatus = async (
             if (serverApproved && data.legacyImportId) {
                 try {
                     let targetLegacyRef = doc(db, 'legacy_employee_imports', data.legacyImportId);
-                    await updateDoc(targetLegacyRef, { 
+                    await updateDoc(targetLegacyRef, {
                         status: 'Finalized',
                         finalEmployeeId: empId,
                         linkedUid: data.linkedUid || '',
                         finalizedAt: new Date().toISOString()
                     });
-                } catch {}
+                } catch { }
             }
 
             // Sync Google Drive AFTER employees/{submissionId} and storage migration have committed (UDF-AUD-468)
@@ -2180,7 +2181,7 @@ export const subscribeToSubmissions = (callback: (submissions: OnboardingSubmiss
     // If siteIds is an empty array, the user has no assigned sites — return nothing immediately.
     if (siteIds !== undefined && siteIds.length === 0) {
         callback([]);
-        return () => {};
+        return () => { };
     }
 
     let q = query(collection(db, SUBMISSIONS_COLLECTION), orderBy("timestamp", "desc"), limit(500));
@@ -2219,80 +2220,58 @@ export const subscribeToSubmissions = (callback: (submissions: OnboardingSubmiss
 };
 
 export const subscribeToSubmissionsByUid = (uid: string, callback: (submissions: OnboardingSubmission[]) => void) => {
-    const qByEmpId = query(collection(db, SUBMISSIONS_COLLECTION), where("employeeId", "==", uid));
-    const qByUid = query(collection(db, SUBMISSIONS_COLLECTION), where("uid", "==", uid));
-    const qByLinkedUid = query(collection(db, SUBMISSIONS_COLLECTION), where("linkedUid", "==", uid));
-    const docRef = doc(db, SUBMISSIONS_COLLECTION, uid);
+    // COST-03: Sequentially resolve canonical docId / UID match before attaching a single listener (saves 3 extra queries/listeners)
+    let cancelled = false;
+    let activeUnsub: () => void = () => { };
 
-    let empDocs: OnboardingSubmission[] = [];
-    let uidDocs: OnboardingSubmission[] = [];
-    let linkedUidDocs: OnboardingSubmission[] = [];
-    let docDocs: OnboardingSubmission[] = [];
+    const startSequential = async () => {
+        try {
+            const docRef = doc(db, SUBMISSIONS_COLLECTION, uid);
+            const docSnap = await getDoc(docRef);
+            if (cancelled) return;
+            if (docSnap.exists()) {
+                callback([{ id: docSnap.id, ...docSnap.data() } as OnboardingSubmission]);
+                activeUnsub = onSnapshot(docRef, (liveSnap) => {
+                    if (cancelled) return;
+                    callback(liveSnap.exists() ? [{ id: liveSnap.id, ...liveSnap.data() } as OnboardingSubmission] : []);
+                }, (error) => log.error('subscribeToSubmissionsByUid Doc Error:', error));
+                return;
+            }
 
-    let hasEmpReturned = false;
-    let hasUidReturned = false;
-    let hasLinkedUidReturned = false;
-    let hasDocReturned = false;
+            const lookups: Array<[string, any]> = [
+                ['Uid', query(collection(db, SUBMISSIONS_COLLECTION), where("uid", "==", uid), limit(5))],
+                ['LinkedUid', query(collection(db, SUBMISSIONS_COLLECTION), where("linkedUid", "==", uid), limit(5))],
+                ['EmpId', query(collection(db, SUBMISSIONS_COLLECTION), where("employeeId", "==", uid), limit(5))]
+            ];
 
-    const emit = () => {
-        if (!hasEmpReturned || !hasUidReturned || !hasLinkedUidReturned || !hasDocReturned) return;
-        
-        // Merge and deduplicate by ID
-        const all = [...empDocs, ...uidDocs, ...linkedUidDocs, ...docDocs];
-        const unique = Array.from(new Map(all.map(item => [item.id, item])).values());
-        
-        callback(unique);
+            for (const [label, q] of lookups) {
+                try {
+                    const snap = await getDocs(q);
+                    if (cancelled) return;
+                    if (!snap.empty) {
+                        callback(snap.docs.map((d: any) => ({ id: d.id, ...(d.data() as Record<string, any>) } as OnboardingSubmission)));
+                        activeUnsub = onSnapshot(q, (liveSnap: any) => {
+                            if (cancelled) return;
+                            callback(liveSnap.docs.map((d: any) => ({ id: d.id, ...(d.data() as Record<string, any>) } as OnboardingSubmission)));
+                        }, (error: any) => log.error(`subscribeToSubmissionsByUid ${label} Error:`, error));
+                        return;
+                    }
+                } catch (qErr) {
+                    log.error(`subscribeToSubmissionsByUid ${label} Lookup Error:`, qErr);
+                }
+            }
+
+            if (!cancelled) callback([]);
+        } catch (error) {
+            log.error('subscribeToSubmissionsByUid Error:', error);
+            if (!cancelled) callback([]);
+        }
     };
 
-    const unsubEmpId = onSnapshot(qByEmpId, (snap) => {
-        empDocs = snap.docs.map(d => ({ id: d.id, ...d.data() } as OnboardingSubmission));
-        hasEmpReturned = true;
-        emit();
-    }, (error) => {
-        log.error('subscribeToSubmissionsByUid EmpId Error:', error);
-        hasEmpReturned = true;
-        emit();
-    });
-    
-    const unsubUid = onSnapshot(qByUid, (snap) => {
-        uidDocs = snap.docs.map(d => ({ id: d.id, ...d.data() } as OnboardingSubmission));
-        hasUidReturned = true;
-        emit();
-    }, (error) => {
-        log.error('subscribeToSubmissionsByUid Uid Error:', error);
-        hasUidReturned = true;
-        emit();
-    });
-
-    const unsubLinkedUid = onSnapshot(qByLinkedUid, (snap) => {
-        linkedUidDocs = snap.docs.map(d => ({ id: d.id, ...d.data() } as OnboardingSubmission));
-        hasLinkedUidReturned = true;
-        emit();
-    }, (error) => {
-        log.error('subscribeToSubmissionsByUid LinkedUid Error:', error);
-        hasLinkedUidReturned = true;
-        emit();
-    });
-
-    const unsubDoc = onSnapshot(docRef, (docSnap) => {
-        if (docSnap.exists()) {
-            docDocs = [{ id: docSnap.id, ...docSnap.data() } as OnboardingSubmission];
-        } else {
-            docDocs = [];
-        }
-        hasDocReturned = true;
-        emit();
-    }, (error) => {
-        log.error('subscribeToSubmissionsByUid Doc Error:', error);
-        hasDocReturned = true;
-        emit();
-    });
-
+    startSequential();
     return () => {
-        unsubEmpId();
-        unsubUid();
-        unsubLinkedUid();
-        unsubDoc();
+        cancelled = true;
+        activeUnsub();
     };
 };
 
@@ -2325,89 +2304,99 @@ export const subscribeToEmployeeById = (uid: string, callback: (employee: Firest
     return unsubscribe;
 };
 
-export const subscribeToEmployeeByUid = (uid: string, callback: (employee: FirestoreEmployee | null) => void) => {
-    log.log(`[employeeService] Subscribing to employee by UID/linkedUid/verified Email: ${uid}`);
-    
-    const docRef = doc(db, EMPLOYEES_COLLECTION, uid);
-    const qByUid = query(collection(db, EMPLOYEES_COLLECTION), where("uid", "==", uid));
-    const qByLinkedUid = query(collection(db, EMPLOYEES_COLLECTION), where("linkedUid", "==", uid));
-    const currentUser = auth.currentUser;
-    const verifiedEmail = currentUser?.emailVerified && currentUser.email ? currentUser.email.toLowerCase().trim() : '';
+export const subscribeToEmployeeByUid = (
+    uid: string,
+    callback: (employee: FirestoreEmployee | null) => void,
+    fallbackPortalId?: string
+) => {
+    log.log(`[employeeService] Subscribing sequentially to employee by docId/UID/linkedUid/Email: ${uid}`);
+    let cancelled = false;
+    let activeUnsub: () => void = () => { };
 
-    let docEmp: FirestoreEmployee | null = null;
-    let uidEmp: FirestoreEmployee | null = null;
-    let linkedEmp: FirestoreEmployee | null = null;
-    let emailEmp: FirestoreEmployee | null = null;
-
-    let hasDocReturned = false;
-    let hasUidReturned = false;
-    let hasLinkedReturned = false;
-    let hasEmailReturned = !verifiedEmail;
-
-    const emit = () => {
-        if (!hasDocReturned || !hasUidReturned || !hasLinkedReturned || !hasEmailReturned) return;
-        const candidate = docEmp || uidEmp || linkedEmp || emailEmp;
-        callback(candidate);
+    const attachDocListener = (targetRef: ReturnType<typeof doc>, initialSnap?: any) => {
+        if (initialSnap?.exists()) {
+            callback({ id: initialSnap.id, ...initialSnap.data() } as unknown as FirestoreEmployee);
+        }
+        activeUnsub = onSnapshot(targetRef, (liveSnap) => {
+            if (cancelled) return;
+            callback(liveSnap.exists() ? ({ id: liveSnap.id, ...liveSnap.data() } as unknown as FirestoreEmployee) : null);
+        }, (error) => {
+            console.error("subscribeToEmployeeByUid Live Doc Error:", error);
+        });
     };
 
-    const unsubDoc = onSnapshot(docRef, (snap) => {
-        if (snap.exists()) {
-            docEmp = { id: snap.id, ...snap.data() } as unknown as FirestoreEmployee;
-        } else {
-            docEmp = null;
+    const startSequential = async () => {
+        try {
+            // 1. Canonical docId check first (1 read covers 99% of logins)
+            const candidateDocIds = fallbackPortalId && fallbackPortalId !== uid ? [uid, fallbackPortalId] : [uid];
+            for (const docId of candidateDocIds) {
+                if (!docId) continue;
+                try {
+                    const directRef = doc(db, EMPLOYEES_COLLECTION, docId);
+                    const directSnap = await getDoc(directRef);
+                    if (cancelled) return;
+                    if (directSnap.exists()) {
+                        attachDocListener(directRef, directSnap);
+                        return;
+                    }
+                } catch (docErr) {
+                    console.error("subscribeToEmployeeByUid Doc Error:", docErr);
+                }
+            }
+
+            // 2. Sequential fallback queries only when canonical docId missed
+            const currentUser = auth.currentUser;
+            const verifiedEmail = currentUser?.emailVerified && currentUser.email ? currentUser.email.toLowerCase().trim() : '';
+            const fallbacks: Array<[string, any]> = [
+                ['Uid', query(collection(db, EMPLOYEES_COLLECTION), where("uid", "==", uid), limit(1))],
+                ['LinkedUid', query(collection(db, EMPLOYEES_COLLECTION), where("linkedUid", "==", uid), limit(1))]
+            ];
+            if (verifiedEmail) {
+                fallbacks.push([
+                    'Email',
+                    query(
+                        collection(db, EMPLOYEES_COLLECTION),
+                        where("linkedGoogleEmail", "==", verifiedEmail),
+                        where("isActive", "==", true),
+                        limit(1)
+                    )
+                ]);
+            }
+
+            for (const [label, q] of fallbacks) {
+                try {
+                    const snap = await getDocs(q);
+                    if (cancelled) return;
+                    if (!snap.empty) {
+                        const matched = snap.docs[0];
+                        attachDocListener(doc(db, EMPLOYEES_COLLECTION, matched.id), matched);
+                        return;
+                    }
+                } catch (qErr) {
+                    console.error(`subscribeToEmployeeByUid ${label} Error:`, qErr);
+                }
+            }
+
+            // 3. No employee record yet (e.g. pending self-onboarded submission): emit null & watch canonical ref only
+            if (!cancelled) {
+                callback(null);
+                const watchRef = doc(db, EMPLOYEES_COLLECTION, fallbackPortalId || uid);
+                activeUnsub = onSnapshot(watchRef, (liveSnap) => {
+                    if (!cancelled && liveSnap.exists()) {
+                        callback({ id: liveSnap.id, ...liveSnap.data() } as unknown as FirestoreEmployee);
+                    }
+                }, () => { });
+            }
+        } catch (err) {
+            console.error("subscribeToEmployeeByUid Error:", err);
+            if (!cancelled) callback(null);
         }
-        hasDocReturned = true;
-        emit();
-    }, (error) => {
-        console.error("subscribeToEmployeeByUid Doc Error:", error);
-        hasDocReturned = true;
-        emit();
-    });
+    };
 
-    const unsubUid = onSnapshot(qByUid, (snap) => {
-        uidEmp = !snap.empty ? ({ id: snap.docs[0].id, ...snap.docs[0].data() } as unknown as FirestoreEmployee) : null;
-        hasUidReturned = true;
-        emit();
-    }, (error) => {
-        console.error("subscribeToEmployeeByUid Uid Error:", error);
-        hasUidReturned = true;
-        emit();
-    });
-
-    const unsubLinked = onSnapshot(qByLinkedUid, (snap) => {
-        linkedEmp = !snap.empty ? ({ id: snap.docs[0].id, ...snap.docs[0].data() } as unknown as FirestoreEmployee) : null;
-        hasLinkedReturned = true;
-        emit();
-    }, (error) => {
-        console.error("subscribeToEmployeeByUid LinkedUid Error:", error);
-        hasLinkedReturned = true;
-        emit();
-    });
-
-    let unsubEmail: () => void = () => {};
-    if (verifiedEmail) {
-        const qByEmail = query(
-            collection(db, EMPLOYEES_COLLECTION),
-            where("linkedGoogleEmail", "==", verifiedEmail),
-            where("isActive", "==", true),
-            limit(1)
-        );
-        unsubEmail = onSnapshot(qByEmail, (snap) => {
-            emailEmp = !snap.empty ? ({ id: snap.docs[0].id, ...snap.docs[0].data() } as unknown as FirestoreEmployee) : null;
-            hasEmailReturned = true;
-            emit();
-        }, (error) => {
-            console.error("subscribeToEmployeeByUid Email Error:", error);
-            hasEmailReturned = true;
-            emit();
-        });
-    }
-
+    startSequential();
     return () => {
-        unsubDoc();
-        unsubUid();
-        unsubLinked();
-        unsubEmail();
+        cancelled = true;
+        activeUnsub();
     };
 };
 
@@ -2452,7 +2441,7 @@ export const updateSubmissionEmployeeId = async (submissionId: string, oldId: st
 };
 
 export const revertSubmissionWorkflow = async (
-    submissionId: string, 
+    submissionId: string,
     targetLevel: number,
     revertComments?: string,
     actorName?: string,
@@ -2486,13 +2475,13 @@ export const revertSubmissionWorkflow = async (
                 for (const prefix of candidatePrefixes) {
                     try {
                         await moveStorageFiles(prefix, targetStoragePath);
-                    } catch {}
+                    } catch { }
                 }
 
                 const employeeName = data.applicantName || getApplicantName(data.formData, data.originalFormSections) || 'Unknown';
                 const currentFolderName = `${empId} - ${employeeName}`;
                 const targetFolderName = `${submissionId} - ${employeeName}`;
-                
+
                 log.log(`[REVERT_CLEANUP] Renaming Google Drive folder from: "${currentFolderName}" to "${targetFolderName}"`);
                 await renameEmployeeFolder(currentFolderName, targetFolderName);
             } catch (err) {
@@ -2509,7 +2498,7 @@ export const revertSubmissionWorkflow = async (
         actionBy: actorName || 'Admin',
         actionByRole: actorRole || 'Admin',
         status: 'Reverted',
-        comments: revertComments && revertComments.trim() 
+        comments: revertComments && revertComments.trim()
             ? `[Reverted to Level ${targetLevel}]: ${revertComments.trim()}`
             : `Reverted from Level ${currentLevel} to Level ${targetLevel}`,
         timestamp: new Date().toISOString()
@@ -2739,7 +2728,7 @@ export const restoreEmployee = async (targetId: string) => {
                 const t = String(d.data()?.itemType || '').toUpperCase();
                 return t === 'EMPLOYEE' || t === 'SUBMISSION';
             });
-            await Promise.all(matching.map((d) => deleteDoc(d.ref).catch(() => {})));
+            await Promise.all(matching.map((d) => deleteDoc(d.ref).catch(() => { })));
         }
     } catch {
         // Non-fatal cleanup for pre-existing legacy recycle_bin duplicates
@@ -3114,12 +3103,9 @@ export const assignToSite = async (
     if (!empData.activeAssignments || empData.activeAssignments.length === 0 || assignment.type === 'PRIMARY') {
         updates.currentSiteId = assignment.siteId;
         try {
-            const sitesSnap = await getDoc(doc(db, 'settings', 'sites'));
-            if (sitesSnap.exists()) {
-                const siteList = (sitesSnap.data()?.sites as any[]) || [];
-                const found = siteList.find(s => s.id === assignment.siteId);
-                if (found) updates.siteName = found.name;
-            }
+            const siteList = await getSites();
+            const found = siteList.find(s => s.id === assignment.siteId);
+            if (found) updates.siteName = found.name;
         } catch (e) {
             console.warn("Could not resolve site name for assignment:", e);
         }
@@ -3193,12 +3179,9 @@ export const relieveFromSite = async (
         const nextPrimary = newActive.find(a => a.type === 'PRIMARY') || newActive[0];
         updates.currentSiteId = nextPrimary.siteId;
         try {
-            const sitesSnap = await getDoc(doc(db, 'settings', 'sites'));
-            if (sitesSnap.exists()) {
-                const siteList = (sitesSnap.data()?.sites as any[]) || [];
-                const found = siteList.find(s => s.id === nextPrimary.siteId);
-                if (found) updates.siteName = found.name;
-            }
+            const siteList = await getSites();
+            const found = siteList.find(s => s.id === nextPrimary.siteId);
+            if (found) updates.siteName = found.name;
         } catch (e) {
             console.warn("Could not resolve site name for reassignment:", e);
         }
@@ -3607,7 +3590,7 @@ export const deleteAssociatedRecords = async (target: string | EmployeeFullConte
     // 5. Leave Balances
     await deleteMatchingDocs(LEAVE_BALANCES_COL, ['employeeId']);
     for (const id of allIds) {
-        await deleteDoc(doc(db, LEAVE_BALANCES_COL, id)).catch(() => {});
+        await deleteDoc(doc(db, LEAVE_BALANCES_COL, id)).catch(() => { });
     }
 
     // 6. Attendance
@@ -3616,7 +3599,7 @@ export const deleteAssociatedRecords = async (target: string | EmployeeFullConte
     // 7. User Engagement & Streaks
     await deleteMatchingDocs('user_engagement', ['userId']);
     for (const id of allIds) {
-        await deleteDoc(doc(db, 'user_engagement', id)).catch(() => {});
+        await deleteDoc(doc(db, 'user_engagement', id)).catch(() => { });
     }
 
     // 8. Complaints & Grievances
@@ -3641,8 +3624,8 @@ export const deleteAssociatedRecords = async (target: string | EmployeeFullConte
     }
 
     // 14. Daily Quiz Logs & Gamification Logs (client rules deny direct delete on immutable ledgers, best-effort cleanup - UDF-AUD-109)
-    await deleteMatchingDocs('daily_quiz_logs', ['userId', 'employeeId']).catch(() => {});
-    await deleteMatchingDocs('gamification_logs', ['userId', 'employeeId']).catch(() => {});
+    await deleteMatchingDocs('daily_quiz_logs', ['userId', 'employeeId']).catch(() => { });
+    await deleteMatchingDocs('gamification_logs', ['userId', 'employeeId']).catch(() => { });
 };
 
 export const getEmployeeRecordCounts = async (target: string | EmployeeFullContext) => {
@@ -3658,7 +3641,7 @@ export const getEmployeeRecordCounts = async (target: string | EmployeeFullConte
             for (const f of fields) {
                 for (const id of allIds) {
                     const q = query(collection(db, collectionName), where(f, "==", id));
-                    queryPromises.push(getDocs(q).then(snap => snap.docs.forEach(d => foundDocIds.add(d.id))).catch(() => {}));
+                    queryPromises.push(getDocs(q).then(snap => snap.docs.forEach(d => foundDocIds.add(d.id))).catch(() => { }));
                 }
             }
             await Promise.all(queryPromises);
@@ -3698,9 +3681,9 @@ export const getEmployeeRecordCounts = async (target: string | EmployeeFullConte
             const balanceDocIds = new Set<string>();
             const promises = allIds.flatMap(id => [
                 getDocs(query(collection(db, LEAVE_BALANCES_COL), where('employeeId', '==', id)))
-                    .then(snap => snap.docs.forEach(d => balanceDocIds.add(d.id))).catch(() => {}),
+                    .then(snap => snap.docs.forEach(d => balanceDocIds.add(d.id))).catch(() => { }),
                 getDoc(doc(db, LEAVE_BALANCES_COL, id))
-                    .then(d => { if (d.exists()) balanceDocIds.add(d.id); }).catch(() => {})
+                    .then(d => { if (d.exists()) balanceDocIds.add(d.id); }).catch(() => { })
             ]);
             await Promise.all(promises);
             return balanceDocIds.size;
@@ -3712,9 +3695,9 @@ export const getEmployeeRecordCounts = async (target: string | EmployeeFullConte
             const engDocIds = new Set<string>();
             const promises = allIds.flatMap(id => [
                 getDocs(query(collection(db, 'user_engagement'), where('userId', '==', id)))
-                    .then(snap => snap.docs.forEach(d => engDocIds.add(d.id))).catch(() => {}),
+                    .then(snap => snap.docs.forEach(d => engDocIds.add(d.id))).catch(() => { }),
                 getDoc(doc(db, 'user_engagement', id))
-                    .then(d => { if (d.exists()) engDocIds.add(d.id); }).catch(() => {})
+                    .then(d => { if (d.exists()) engDocIds.add(d.id); }).catch(() => { })
             ]);
             await Promise.all(promises);
             return engDocIds.size;
@@ -3737,7 +3720,7 @@ export const getEmployeeRecordCounts = async (target: string | EmployeeFullConte
                 try {
                     const directSnap = await getDoc(doc(db, SUBMISSIONS_COLLECTION, ctx.submissionId));
                     if (directSnap.exists()) subDocIds.add(directSnap.id);
-                } catch {}
+                } catch { }
             }
             return Math.max(baseCount, subDocIds.size);
         })(),
@@ -3746,12 +3729,12 @@ export const getEmployeeRecordCounts = async (target: string | EmployeeFullConte
             const draftDocIds = new Set<string>();
             const promises = allIds.map(id =>
                 getDocs(query(collection(db, DRAFTS_COLLECTION), where('ownerUid', '==', id)))
-                    .then(snap => snap.docs.forEach(d => draftDocIds.add(d.id))).catch(() => {})
+                    .then(snap => snap.docs.forEach(d => draftDocIds.add(d.id))).catch(() => { })
             );
             if (ctx.email) {
                 promises.push(
                     getDocs(query(collection(db, DRAFTS_COLLECTION), where('ownerEmail', '==', ctx.email)))
-                        .then(snap => snap.docs.forEach(d => draftDocIds.add(d.id))).catch(() => {})
+                        .then(snap => snap.docs.forEach(d => draftDocIds.add(d.id))).catch(() => { })
                 );
             }
             await Promise.all(promises);
@@ -3812,7 +3795,7 @@ export const permanentDeleteEmployee = async (
             if (ctx.uid) storageFolders.add(`onboarding/${ctx.uid}`);
 
             for (const folder of storageFolders) {
-                await deleteStorageFolder(folder).catch(() => {});
+                await deleteStorageFolder(folder).catch(() => { });
             }
         } catch (err) {
             log.error(`Storage deletion failed for ${resolvedEmpId}:`, err);
@@ -3820,11 +3803,11 @@ export const permanentDeleteEmployee = async (
 
         // 3. Delete Onboarding Submission Doc if exists
         if (ctx.submissionId) {
-            await deleteDoc(doc(db, SUBMISSIONS_COLLECTION, ctx.submissionId)).catch(() => {});
+            await deleteDoc(doc(db, SUBMISSIONS_COLLECTION, ctx.submissionId)).catch(() => { });
         }
         for (const id of ctx.allIds) {
             if (isPortalId(id)) {
-                await deleteDoc(doc(db, SUBMISSIONS_COLLECTION, id)).catch(() => {});
+                await deleteDoc(doc(db, SUBMISSIONS_COLLECTION, id)).catch(() => { });
             }
         }
     }
@@ -3834,13 +3817,13 @@ export const permanentDeleteEmployee = async (
 
     // 5. Delete Employee Doc(s) in Firestore
     if (ctx.docId) {
-        await deleteDoc(doc(db, EMPLOYEES_COLLECTION, ctx.docId)).catch(() => {});
+        await deleteDoc(doc(db, EMPLOYEES_COLLECTION, ctx.docId)).catch(() => { });
     }
     if (ctx.employeeId && ctx.employeeId !== ctx.docId) {
-        await deleteDoc(doc(db, EMPLOYEES_COLLECTION, ctx.employeeId)).catch(() => {});
+        await deleteDoc(doc(db, EMPLOYEES_COLLECTION, ctx.employeeId)).catch(() => { });
     }
     for (const id of ctx.allIds) {
-        await deleteDoc(doc(db, EMPLOYEES_COLLECTION, id)).catch(() => {});
+        await deleteDoc(doc(db, EMPLOYEES_COLLECTION, id)).catch(() => { });
     }
 };
 
@@ -3867,7 +3850,7 @@ const filterSerializable = (obj: any): any => {
 export const saveFormDraft = async (data: any, sectionIndex: number, draftId?: string) => {
     const user = await ensureAuthenticated();
     if (!user) throw new Error('Authentication required to save draft.');
-    
+
     // Always use the draftId (which is the pre-generated Portal ID) if provided.
     // If not provided and user is authenticated (e.g. Google user), reuse their existing cloud draft if one exists.
     let id = draftId;
@@ -3894,7 +3877,7 @@ export const saveFormDraft = async (data: any, sectionIndex: number, draftId?: s
             const empSnap = await getDoc(empRef);
             if (empSnap.exists()) {
                 console.warn(`[saveFormDraft] ${id} is already an active employee in company directory. Aborting draft save.`);
-                try { await deleteDoc(doc(db, DRAFTS_COLLECTION, id)); } catch(e) {}
+                try { await deleteDoc(doc(db, DRAFTS_COLLECTION, id)); } catch (e) { }
                 throw new Error(`APPLICATION_ALREADY_SUBMITTED:${id}`);
             }
         } catch (empErr: any) {
@@ -3910,7 +3893,7 @@ export const saveFormDraft = async (data: any, sectionIndex: number, draftId?: s
                 const subData = subSnap.data();
                 if (subData.status !== 'Rejected' && subData.status !== 'Deleted' && !subData.deletedAt) {
                     console.warn(`[saveFormDraft] Submission ${id} already exists in final submissions. Aborting draft save.`);
-                    try { await deleteDoc(doc(db, DRAFTS_COLLECTION, id)); } catch(e) {}
+                    try { await deleteDoc(doc(db, DRAFTS_COLLECTION, id)); } catch (e) { }
                     throw new Error(`APPLICATION_ALREADY_SUBMITTED:${id}`);
                 }
             }
@@ -3930,7 +3913,7 @@ export const saveFormDraft = async (data: any, sectionIndex: number, draftId?: s
                 const existingData = existingSubDoc.data();
                 if (existingData.status !== 'Rejected' && existingData.status !== 'Deleted' && !existingData.deletedAt) {
                     console.warn(`[saveFormDraft] User ${user.uid} already has an active submission ${existingSubDoc.id}. Aborting draft save.`);
-                    try { await deleteDoc(doc(db, DRAFTS_COLLECTION, existingSubDoc.id)); } catch(e) {}
+                    try { await deleteDoc(doc(db, DRAFTS_COLLECTION, existingSubDoc.id)); } catch (e) { }
                     throw new Error(`APPLICATION_ALREADY_SUBMITTED:${existingSubDoc.id}`);
                 }
             }
@@ -3941,7 +3924,7 @@ export const saveFormDraft = async (data: any, sectionIndex: number, draftId?: s
             // Safely ignore permission errors on list query
         }
     }
-        
+
     const draftRef = doc(db, DRAFTS_COLLECTION, id);
 
     // Filter out Files (they can't be saved to Firestore)
@@ -4041,7 +4024,7 @@ export const deleteFormDraft = async (draftId: string) => {
 export const discardFormDraft = async (draftId: string) => {
     const user = auth.currentUser;
     if (!user) return;
-    
+
     // 1. Delete files in Storage FIRST while the Firestore draft still exists to prove ownership
     try {
         if (draftId && draftId !== user.uid) {
@@ -4231,7 +4214,7 @@ export const verifyEmployeeLogin = async (employeeId: string, password: string, 
                 where("status", "==", "Approved")
             );
             const snapSub = await getDocs(qSub);
-            
+
             if (!snapSub.empty) {
                 const subDoc = snapSub.docs[0];
                 const sub = subDoc.data() as any;
@@ -4537,10 +4520,10 @@ const safeIsoDate = (val: any): string => {
         return isNaN(parsed.getTime()) ? new Date().toISOString() : parsed.toISOString();
     }
     if (val?.toDate && typeof val.toDate === 'function') {
-        try { return val.toDate().toISOString(); } catch (_) {}
+        try { return val.toDate().toISOString(); } catch (_) { }
     }
     if (val?.seconds) {
-        try { return new Date(val.seconds * 1000).toISOString(); } catch (_) {}
+        try { return new Date(val.seconds * 1000).toISOString(); } catch (_) { }
     }
     return new Date().toISOString();
 };
@@ -4594,7 +4577,7 @@ export const getEmployeeTimeline = async (employeeId: string): Promise<TimelineE
                         });
                     }
                 }
-            } catch {}
+            } catch { }
         }
         if (empData.uid) idSet.add(empData.uid);
         if (empData.linkedUid) idSet.add(empData.linkedUid);
@@ -4603,18 +4586,18 @@ export const getEmployeeTimeline = async (employeeId: string): Promise<TimelineE
     const relatedIds = Array.from(idSet).filter(Boolean);
     const primaryEmpId = empData?.employeeId || employeeId;
 
-    const applicantName = empData?.applicantName 
-        || empData?.profileData?.applicantName 
-        || empData?.profileData?.['Applicant Name'] 
-        || empData?.profileData?.['Full Name'] 
-        || empData?.data?.['Applicant Name'] 
-        || empData?.data?.['Full Name'] 
-        || empData?.name 
+    const applicantName = empData?.applicantName
+        || empData?.profileData?.applicantName
+        || empData?.profileData?.['Applicant Name']
+        || empData?.profileData?.['Full Name']
+        || empData?.data?.['Applicant Name']
+        || empData?.data?.['Full Name']
+        || empData?.name
         || 'Employee';
 
-    const designation = empData?.designation 
-        || empData?.profileData?.designation 
-        || empData?.data?.designation 
+    const designation = empData?.designation
+        || empData?.profileData?.designation
+        || empData?.data?.designation
         || 'Security Guard';
 
     const siteName = empData?.currentSite || empData?.siteName || empData?.siteId || '';
@@ -4641,7 +4624,7 @@ export const getEmployeeTimeline = async (employeeId: string): Promise<TimelineE
             const entryStatus = entry.status || 'Reviewed';
             const isApproval = entryStatus === 'Approved' || entryStatus === 'APPROVED' || entryStatus === SubmissionStatus.APPROVED;
             const isRevert = entryStatus === 'Correction Requested' || entryStatus === 'Reverted';
-            
+
             events.push({
                 id: `approval-${idx}-${primaryEmpId}`,
                 type: isApproval ? 'JOINED' : isRevert ? 'UPDATE' : 'SUBMISSION',
@@ -4719,8 +4702,8 @@ export const getEmployeeTimeline = async (employeeId: string): Promise<TimelineE
     // 7. Fetch Leave Requests across all related IDs (including uid field - UDF-AUD-211)
     try {
         const leavePromises = relatedIds.flatMap(rid => [
-            getDocs(query(collection(db, LEAVE_REQ_COL), where('employeeId', '==', rid), limit(100))).catch(() => ({ forEach: () => {} } as any)),
-            getDocs(query(collection(db, LEAVE_REQ_COL), where('uid', '==', rid), limit(100))).catch(() => ({ forEach: () => {} } as any))
+            getDocs(query(collection(db, LEAVE_REQ_COL), where('employeeId', '==', rid), limit(100))).catch(() => ({ forEach: () => { } } as any)),
+            getDocs(query(collection(db, LEAVE_REQ_COL), where('uid', '==', rid), limit(100))).catch(() => ({ forEach: () => { } } as any))
         ]);
         const leaveSnaps = await Promise.all(leavePromises);
         const seenLeaveIds = new Set<string>();
@@ -4741,14 +4724,14 @@ export const getEmployeeTimeline = async (employeeId: string): Promise<TimelineE
                 });
             });
         });
-    } catch (_) {}
+    } catch (_) { }
 
     // 8. Fetch Disciplinary Actions across all related IDs (including uid and targetUserId - UDF-AUD-211)
     try {
         const discPromises = relatedIds.flatMap(rid => [
-            getDocs(query(collection(db, 'disciplinary_actions'), where('employeeId', '==', rid), limit(100))).catch(() => ({ forEach: () => {} } as any)),
-            getDocs(query(collection(db, 'disciplinary_actions'), where('uid', '==', rid), limit(100))).catch(() => ({ forEach: () => {} } as any)),
-            getDocs(query(collection(db, 'disciplinary_actions'), where('targetUserId', '==', rid), limit(100))).catch(() => ({ forEach: () => {} } as any))
+            getDocs(query(collection(db, 'disciplinary_actions'), where('employeeId', '==', rid), limit(100))).catch(() => ({ forEach: () => { } } as any)),
+            getDocs(query(collection(db, 'disciplinary_actions'), where('uid', '==', rid), limit(100))).catch(() => ({ forEach: () => { } } as any)),
+            getDocs(query(collection(db, 'disciplinary_actions'), where('targetUserId', '==', rid), limit(100))).catch(() => ({ forEach: () => { } } as any))
         ]);
         const discSnaps = await Promise.all(discPromises);
         const seenDiscIds = new Set<string>();
@@ -4768,14 +4751,14 @@ export const getEmployeeTimeline = async (employeeId: string): Promise<TimelineE
                 });
             });
         });
-    } catch (_) {}
+    } catch (_) { }
 
     // 9. Fetch Data Correction Requests across all related IDs (UDF-AUD-92: query targetId and submissionId)
     try {
         const corrPromises: Promise<any>[] = [];
         relatedIds.forEach(rid => {
-            corrPromises.push(getDocs(query(collection(db, 'correction_requests'), where('targetId', '==', rid), limit(100))).catch(() => ({ forEach: () => {} } as any)));
-            corrPromises.push(getDocs(query(collection(db, 'correction_requests'), where('submissionId', '==', rid), limit(100))).catch(() => ({ forEach: () => {} } as any)));
+            corrPromises.push(getDocs(query(collection(db, 'correction_requests'), where('targetId', '==', rid), limit(100))).catch(() => ({ forEach: () => { } } as any)));
+            corrPromises.push(getDocs(query(collection(db, 'correction_requests'), where('submissionId', '==', rid), limit(100))).catch(() => ({ forEach: () => { } } as any)));
         });
         const corrSnaps = await Promise.all(corrPromises);
         const seenCorrIds = new Set<string>();
@@ -4803,13 +4786,13 @@ export const getEmployeeTimeline = async (employeeId: string): Promise<TimelineE
                 });
             });
         });
-    } catch (_) {}
+    } catch (_) { }
 
     // 9.5. Fetch Account Updates & Resignations across all related IDs (UDF-AUD-92)
     try {
         const [updateSnaps, resigSnaps] = await Promise.all([
-            Promise.all(relatedIds.map(rid => getDocs(query(collection(db, 'account_updates'), where('employeeId', '==', rid), limit(100))).catch(() => ({ forEach: () => {} } as any)))),
-            Promise.all(relatedIds.map(rid => getDocs(query(collection(db, 'resignations'), where('employeeId', '==', rid), limit(100))).catch(() => ({ forEach: () => {} } as any))))
+            Promise.all(relatedIds.map(rid => getDocs(query(collection(db, 'account_updates'), where('employeeId', '==', rid), limit(100))).catch(() => ({ forEach: () => { } } as any)))),
+            Promise.all(relatedIds.map(rid => getDocs(query(collection(db, 'resignations'), where('employeeId', '==', rid), limit(100))).catch(() => ({ forEach: () => { } } as any))))
         ]);
 
         const seenUpdateIds = new Set<string>();
@@ -4847,7 +4830,7 @@ export const getEmployeeTimeline = async (employeeId: string): Promise<TimelineE
                 });
             });
         });
-    } catch (_) {}
+    } catch (_) { }
 
     // 10. Fallback: If empData was found but yielded no specific event, add an active record overview
     if (events.length === 0 && empData) {
@@ -4928,7 +4911,7 @@ export const searchAllEmployees = async (searchTerm: string, allowedSiteIds?: st
     const snapshots = await Promise.all(
         queries.map(q => getDocs(q).catch(e => {
             console.warn("Search query variant failed:", e);
-            return { forEach: () => {} } as any;
+            return { forEach: () => { } } as any;
         }))
     );
 
@@ -4953,8 +4936,8 @@ export const searchAllEmployees = async (searchTerm: string, allowedSiteIds?: st
                 name: extractName(data),
                 employeeId: data.employeeId || id,
                 designation: extractDesignation(data),
-                status: isSubmission 
-                    ? `Submission (${data.status || 'Pending'})` 
+                status: isSubmission
+                    ? `Submission (${data.status || 'Pending'})`
                     : (Boolean(data.deletedAt || data.isDeleted) ? 'Recycle Bin' : data.isRelieved ? 'Relieved' : 'Active'),
                 type: isSubmission ? 'SUBMISSION' : 'EMPLOYEE',
                 siteName: extractSite(data),
@@ -4985,7 +4968,7 @@ export const searchAllEmployees = async (searchTerm: string, allowedSiteIds?: st
                     siteId: extractSiteId(data)
                 });
             }
-        } catch (_) {}
+        } catch (_) { }
     }
 
     if (!addedIds.has(rawTerm)) {
@@ -5009,7 +4992,7 @@ export const searchAllEmployees = async (searchTerm: string, allowedSiteIds?: st
                     siteId: extractSiteId(data)
                 });
             }
-        } catch (_) {}
+        } catch (_) { }
     }
 
     // Enforce Site-Scoping for delegated supervisors (UDF-AUD-92)
@@ -5027,7 +5010,7 @@ export const searchAllEmployees = async (searchTerm: string, allowedSiteIds?: st
 export const adminUpdateEmployeeEmail = async (employeeId: string, newEmail: string) => {
     const adminControlEmployeeAuth = httpsCallable(functions, 'adminControlEmployeeAuth');
     await adminControlEmployeeAuth({ employeeId, action: 'update_email', payload: { email: newEmail } });
-    
+
     // Also update profile display email across Form Builder keys & synced onboarding_submissions (UDF-AUD-215)
     try {
         const resolvedEmp = await resolveEmployeeDoc(employeeId);
@@ -5036,16 +5019,13 @@ export const adminUpdateEmployeeEmail = async (employeeId: string, newEmail: str
 
         const emailFieldIds: string[] = [];
         try {
-            const secSnap = await getDoc(doc(db, 'settings', 'form_sections'));
-            if (secSnap.exists()) {
-                const secs = (secSnap.data().sections || []) as FormSection[];
-                secs.forEach(s => s.fields?.forEach(f => {
-                    if (f?.label && /email/i.test(f.label)) {
-                        emailFieldIds.push(f.id);
-                    }
-                }));
-            }
-        } catch {}
+            const secs = await getFormSectionsOnce() as FormSection[];
+            secs.forEach(s => s.fields?.forEach(f => {
+                if (f?.label && /email/i.test(f.label)) {
+                    emailFieldIds.push(f.id);
+                }
+            }));
+        } catch { }
 
         const empUpdates: Record<string, any> = {
             email: newEmail,
@@ -5074,7 +5054,7 @@ export const adminUpdateEmployeeEmail = async (employeeId: string, newEmail: str
                 subUpdates[`formData.${fid}`] = newEmail;
                 subUpdates[`data.${fid}`] = newEmail;
             });
-            await updateDoc(doc(db, SUBMISSIONS_COLLECTION, subId), subUpdates).catch(() => {});
+            await updateDoc(doc(db, SUBMISSIONS_COLLECTION, subId), subUpdates).catch(() => { });
         }
     } catch (e) {
         log.warn("Failed to sync profile card display email in Firestore:", e);
@@ -5237,7 +5217,7 @@ const CORRECTION_REQUESTS_COLLECTION = 'correction_requests';
 
 export const createCorrectionRequest = async (req: Omit<CorrectionRequest, 'id' | 'status' | 'createdAt'>): Promise<string> => {
     const requestId = uuidv4();
-    
+
     // Resolve exact target document ID so requestDoc always has the exact Firestore document ID
     const targetCollection = req.targetType === 'employee' ? EMPLOYEES_COLLECTION : SUBMISSIONS_COLLECTION;
     let targetRef = doc(db, targetCollection, req.targetId);
@@ -5254,7 +5234,7 @@ export const createCorrectionRequest = async (req: Omit<CorrectionRequest, 'id' 
 
     const resolvedTargetId = targetSnap.exists() ? targetRef.id : req.targetId;
     const targetData = targetSnap.exists() ? (targetSnap.data() as any) : {};
-    
+
     // Determine Auth Provider & Google Email
     const authProvider: 'google' | 'manual' = targetData.authProvider === 'google' || (!!targetData.linkedGoogleEmail && targetData.authProvider !== 'manual')
         ? 'google'
@@ -5264,10 +5244,10 @@ export const createCorrectionRequest = async (req: Omit<CorrectionRequest, 'id' 
     // Extract verification DOB and Phone for manual candidates
     const rawData = targetData.formData || targetData.profileData || targetData.data || {};
     const candidateSections = targetData.originalFormSections || [];
-    
+
     // Look for DOB
     let verificationDob: string | null = null;
-    const dobField = candidateSections.flatMap((s: any) => s.fields || []).find((f: any) => 
+    const dobField = candidateSections.flatMap((s: any) => s.fields || []).find((f: any) =>
         (f.label && f.label.toLowerCase().includes('birth')) || f.id === '6e570a01-14e0-4e18-b112-97ddc51d0778'
     );
     if (dobField && rawData[dobField.id]) {
@@ -5278,8 +5258,8 @@ export const createCorrectionRequest = async (req: Omit<CorrectionRequest, 'id' 
 
     // Look for Phone
     let verificationPhone: string | null = null;
-    const phoneField = candidateSections.flatMap((s: any) => s.fields || []).find((f: any) => 
-        (f.label && (f.label.toLowerCase().includes('phone') || f.label.toLowerCase().includes('mobile'))) || 
+    const phoneField = candidateSections.flatMap((s: any) => s.fields || []).find((f: any) =>
+        (f.label && (f.label.toLowerCase().includes('phone') || f.label.toLowerCase().includes('mobile'))) ||
         f.id === 'eb3617dc-9f1d-475d-a2db-005b6bc2500c'
     );
     if (phoneField && rawData[phoneField.id]) {
@@ -5291,7 +5271,7 @@ export const createCorrectionRequest = async (req: Omit<CorrectionRequest, 'id' 
     // Extract values & definitions for requested fields only (Principle of Least Privilege)
     const requestedFieldValues: Record<string, any> = {};
     const requestedFieldDefinitions: any[] = [];
-    
+
     if (Array.isArray(req.requestedFields)) {
         req.requestedFields.forEach(fieldId => {
             requestedFieldValues[fieldId] = rawData[fieldId] !== undefined ? rawData[fieldId] : '';
@@ -5322,11 +5302,11 @@ export const createCorrectionRequest = async (req: Omit<CorrectionRequest, 'id' 
         createdAt: Timestamp.now()
     };
     await setDoc(doc(db, CORRECTION_REQUESTS_COLLECTION, requestId), requestDoc);
-    
+
     if (targetSnap.exists()) {
         await updateDoc(targetRef, { activeCorrectionToken: requestId });
     }
-    
+
     await logSystemAction('CREATE', 'EMPLOYEES', `Issued data correction link for ${req.applicantName} (${req.targetId})`);
     return requestId;
 };
@@ -5336,22 +5316,22 @@ export const getCorrectionRequest = async (requestId: string): Promise<Correctio
     const docSnap = await getDoc(docRef);
     if (docSnap.exists()) {
         const rawData = docSnap.data() as any;
-        
+
         // Convert Timestamps to ISO strings for frontend compatibility
         const expiryDate = rawData.expiresAt && typeof rawData.expiresAt.toDate === 'function'
             ? rawData.expiresAt.toDate()
             : new Date(rawData.expiresAt);
-            
+
         const createdDate = rawData.createdAt && typeof rawData.createdAt.toDate === 'function'
             ? rawData.createdAt.toDate()
             : new Date(rawData.createdAt);
-            
+
         const data: CorrectionRequest = {
             ...rawData,
             expiresAt: expiryDate.toISOString(),
             createdAt: createdDate.toISOString()
         };
-        
+
         // Auto-check expiry and lockout (computed dynamically to prevent guest write failures)
         const now = new Date();
         if (data.status === 'pending' && now > expiryDate) {
@@ -5359,7 +5339,7 @@ export const getCorrectionRequest = async (requestId: string): Promise<Correctio
         } else if (data.status === 'pending' && data.failedAttempts && data.failedAttempts >= 5) {
             data.status = 'locked';
         }
-        
+
         return data;
     }
     return null;
@@ -5481,23 +5461,23 @@ export const getAllCorrectionRequests = async (): Promise<CorrectionRequest[]> =
     );
     const snap = await getDocs(q);
     const requests: CorrectionRequest[] = [];
-    
+
     const now = new Date();
     for (const d of snap.docs) {
         const data = d.data() as any;
         const expiryDate = data.expiresAt && typeof data.expiresAt.toDate === 'function'
             ? data.expiresAt.toDate()
             : new Date(data.expiresAt);
-            
+
         const createdDate = data.createdAt && typeof data.createdAt.toDate === 'function'
             ? data.createdAt.toDate()
             : new Date(data.createdAt);
-            
+
         let status = data.status;
         if (status === 'pending' && now > expiryDate) {
             status = 'expired';
         }
-        
+
         requests.push({
             ...data,
             id: d.id,
@@ -5548,19 +5528,19 @@ export const deleteCorrectionRequest = async (
     // 1. Delete request doc
     const docRef = doc(db, CORRECTION_REQUESTS_COLLECTION, requestId);
     await deleteDoc(docRef);
-    
+
     // 2. Clear activeCorrectionToken on target doc (UDF-AUD-94)
     try {
         if (targetType === 'submission') {
             const targetRef = doc(db, SUBMISSIONS_COLLECTION, targetId);
-            await updateDoc(targetRef, { 
+            await updateDoc(targetRef, {
                 activeCorrectionToken: null,
                 hasActiveCorrectionToken: false
             });
         } else {
             const resolvedEmp = await resolveEmployeeDoc(targetId);
             const empRef = resolvedEmp?.ref || doc(db, EMPLOYEES_COLLECTION, targetId);
-            await updateDoc(empRef, { 
+            await updateDoc(empRef, {
                 activeCorrectionToken: null,
                 hasActiveCorrectionToken: false
             });

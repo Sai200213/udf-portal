@@ -12,6 +12,89 @@ const ACCOUNT_UPD_COL = 'account_updates';
 const RESIGNATION_COL = 'resignations';
 const DISCIPLINARY_COL = 'disciplinary_actions';
 
+const chunkSiteIds = (siteIds: string[], size = 30): string[][] => {
+    const chunks: string[][] = [];
+    for (let i = 0; i < siteIds.length; i += size) {
+        chunks.push(siteIds.slice(i, i + size));
+    }
+    return chunks;
+};
+
+/**
+ * Shared capped site-scoped stream helper (COST-06 + UDF-AUD-492):
+ * Chunks allowedSiteIds in slices of 30 so Firestore `in` queries work for 31+ sites
+ * without falling back to full-collection scans or permission errors.
+ */
+function subscribeSiteScopedCollection<T extends { id: string }>(
+    collectionName: string,
+    callback: (items: T[]) => void,
+    options: {
+        allowedSiteIds?: string[];
+        baseConstraints?: QueryConstraint[];
+        globalOrderByField?: string;
+        maxItems?: number;
+        sortMerged?: (a: T, b: T) => number;
+        logLabel?: string;
+    } = {}
+): () => void {
+    const {
+        allowedSiteIds,
+        baseConstraints = [],
+        globalOrderByField,
+        maxItems = 200,
+        sortMerged,
+        logLabel = collectionName
+    } = options;
+
+    if (allowedSiteIds !== undefined && allowedSiteIds.length === 0) {
+        callback([]);
+        return () => {};
+    }
+
+    if (allowedSiteIds && allowedSiteIds.length > 0) {
+        const chunks = chunkSiteIds(allowedSiteIds, 30);
+        const perChunk = new Map<number, T[]>();
+        const emitMerged = () => {
+            const combined = Array.from(perChunk.values()).flat();
+            const unique = Array.from(new Map(combined.map(item => [item.id, item])).values());
+            if (sortMerged) unique.sort(sortMerged);
+            callback(unique);
+        };
+
+        const unsubs = chunks.map((chunk, idx) => {
+            const q = query(
+                collection(db, collectionName),
+                ...baseConstraints,
+                where('siteId', 'in', chunk),
+                limit(maxItems)
+            );
+            return onSnapshot(q, (snap) => {
+                perChunk.set(idx, snap.docs.map(d => ({ ...d.data(), id: d.id } as T)));
+                emitMerged();
+            }, (error) => {
+                log.error(`Error subscribing to ${logLabel} (site chunk ${idx}):`, error);
+            });
+        });
+
+        return () => unsubs.forEach(u => u());
+    }
+
+    const constraints: QueryConstraint[] = [...baseConstraints];
+    if (globalOrderByField) {
+        constraints.push(orderBy(globalOrderByField, 'desc'));
+    }
+    constraints.push(limit(maxItems));
+
+    return onSnapshot(query(collection(db, collectionName), ...constraints), (snap) => {
+        const items = snap.docs.map(d => ({ ...d.data(), id: d.id } as T));
+        if (sortMerged && !globalOrderByField) items.sort(sortMerged);
+        log.log(`Synced ${items.length} ${logLabel}`);
+        callback(items);
+    }, (error) => {
+        log.error(`Error subscribing to ${logLabel}:`, error);
+    });
+}
+
 /**
  * Recursively scans an object or array for File instances, uploads them to Firebase Storage,
  * and replaces them with their download URLs while stripping undefined fields (UDF-AUD-91, UDF-AUD-165).
@@ -74,54 +157,63 @@ const fetchPaginatedCollection = async <T>(
     if (status && status !== 'ALL') {
         baseConstraints.push(where('status', '==', status));
     }
-    if (allowedSiteIds && allowedSiteIds.length > 0 && allowedSiteIds.length <= 30) {
-        baseConstraints.push(where('siteId', 'in', allowedSiteIds));
-    }
 
-    const filterOverflowSites = (rows: T[]) => {
-        if (allowedSiteIds && allowedSiteIds.length > 30) {
-            const siteSet = new Set(allowedSiteIds);
-            return rows.filter((r: any) => r.siteId && siteSet.has(r.siteId));
+    const fetchChunkWithFallback = async (constraints: QueryConstraint[]) => {
+        try {
+            const snap = await getDocs(
+                query(
+                    collection(db, collectionName),
+                    ...constraints,
+                    orderBy('submissionDate', 'desc'),
+                    ...(cursorDoc ? [startAfter(cursorDoc)] : []),
+                    limit(pageSize + 1)
+                )
+            );
+            return snap;
+        } catch (err: any) {
+            if (err?.code === 'failed-precondition' || String(err?.message || '').toLowerCase().includes('index')) {
+                return await getDocs(
+                    query(
+                        collection(db, collectionName),
+                        ...constraints,
+                        ...(cursorDoc ? [startAfter(cursorDoc)] : []),
+                        limit(pageSize + 1)
+                    )
+                );
+            }
+            throw err;
         }
-        return rows;
     };
 
-    try {
-        const orderedConstraints: QueryConstraint[] = [
-            ...baseConstraints,
-            orderBy('submissionDate', 'desc'),
-            ...(cursorDoc ? [startAfter(cursorDoc)] : []),
-            limit(pageSize + 1)
-        ];
-        const snap = await getDocs(query(collection(db, collectionName), ...orderedConstraints));
-        const hasMore = snap.docs.length > pageSize;
-        const pageDocs = hasMore ? snap.docs.slice(0, pageSize) : snap.docs;
-        const rawItems = pageDocs.map(d => ({ ...d.data(), id: d.id } as T));
-        return {
-            items: filterOverflowSites(rawItems),
-            lastDoc: pageDocs.length > 0 ? pageDocs[pageDocs.length - 1] : cursorDoc,
-            hasMore
-        };
-    } catch (err: any) {
-        // Fallback if composite index is still building or missing on older collections
-        if (err?.code === 'failed-precondition' || String(err?.message || '').toLowerCase().includes('index')) {
-            const fallbackConstraints: QueryConstraint[] = [
-                ...baseConstraints,
-                ...(cursorDoc ? [startAfter(cursorDoc)] : []),
-                limit(pageSize + 1)
-            ];
-            const snap = await getDocs(query(collection(db, collectionName), ...fallbackConstraints));
-            const hasMore = snap.docs.length > pageSize;
-            const pageDocs = hasMore ? snap.docs.slice(0, pageSize) : snap.docs;
-            const rawItems = pageDocs.map(d => ({ ...d.data(), id: d.id } as T));
-            return {
-                items: filterOverflowSites(rawItems),
-                lastDoc: pageDocs.length > 0 ? pageDocs[pageDocs.length - 1] : cursorDoc,
-                hasMore
-            };
+    if (allowedSiteIds && allowedSiteIds.length > 30) {
+        // Chunk into 30-site Firestore `in` queries so `canStaffViewSite` list rules always pass (UDF-AUD-492)
+        const chunks: string[][] = [];
+        for (let i = 0; i < allowedSiteIds.length; i += 30) {
+            chunks.push(allowedSiteIds.slice(i, i + 30));
         }
-        throw err;
+        const snaps = await Promise.all(
+            chunks.map(chunk => fetchChunkWithFallback([...baseConstraints, where('siteId', 'in', chunk)]))
+        );
+        const merged = snaps
+            .flatMap(s => s.docs.map(d => ({ ...d.data(), id: d.id } as T)))
+            .sort((a: any, b: any) => String(b.submissionDate || '').localeCompare(String(a.submissionDate || '')));
+        return { items: merged, lastDoc: null, hasMore: false };
     }
+
+    const scopedConstraints: QueryConstraint[] = [...baseConstraints];
+    if (allowedSiteIds && allowedSiteIds.length > 0) {
+        scopedConstraints.push(where('siteId', 'in', allowedSiteIds));
+    }
+
+    const snap = await fetchChunkWithFallback(scopedConstraints);
+    const hasMore = snap.docs.length > pageSize;
+    const pageDocs = hasMore ? snap.docs.slice(0, pageSize) : snap.docs;
+    const items = pageDocs.map(d => ({ ...d.data(), id: d.id } as T));
+    return {
+        items,
+        lastDoc: pageDocs.length > 0 ? pageDocs[pageDocs.length - 1] : cursorDoc,
+        hasMore
+    };
 };
 
 // Cursor-paginated leave requests fetcher (UDF-AUD-133)
@@ -142,38 +234,23 @@ export const fetchLeaveRequestsByStatus = async (status?: string, allowedSiteIds
 
 // --- Leave Requests (Pending real-time stream scoped by site when restricted) ---
 export const subscribeToLeaveRequests = (callback: (reqs: LeaveRequest[]) => void, allowedSiteIds?: string[]) => {
-    if (allowedSiteIds !== undefined && allowedSiteIds.length === 0) {
-        callback([]);
-        return () => {};
-    }
-    const constraints: QueryConstraint[] = [where('status', '==', 'Pending')];
-    if (allowedSiteIds && allowedSiteIds.length > 0 && allowedSiteIds.length <= 30) {
-        constraints.push(where('siteId', 'in', allowedSiteIds));
-    }
-    constraints.push(limit(200));
-
-    return onSnapshot(query(collection(db, LEAVE_REQ_COL), ...constraints), (snap) => {
-        let reqs = snap.docs.map(d => ({ ...d.data(), id: d.id } as LeaveRequest));
-        if (allowedSiteIds && allowedSiteIds.length > 30) {
-            const siteSet = new Set(allowedSiteIds);
-            reqs = reqs.filter(r => r.siteId && siteSet.has(r.siteId));
-        }
-        log.log(`Synced ${reqs.length} pending leave requests`);
-        callback(reqs);
-    }, (error) => {
-        log.error("Error subscribing to leave requests:", error);
+    return subscribeSiteScopedCollection<LeaveRequest>(LEAVE_REQ_COL, callback, {
+        allowedSiteIds,
+        baseConstraints: [where('status', '==', 'Pending')],
+        maxItems: 200,
+        logLabel: 'pending leave requests'
     });
 };
 
-const buildEmployeeIdQuery = (collPath: string, employeeId: string | string[]) => {
+const buildEmployeeIdQuery = (collPath: string, employeeId: string | string[], maxItems = 100) => {
     const ids = (Array.isArray(employeeId) ? employeeId : [employeeId]).filter(Boolean);
     if (ids.length === 0) {
-        return query(collection(db, collPath), where("employeeId", "==", "___dummy_nonexistent_id___"));
+        return query(collection(db, collPath), where("employeeId", "==", "___dummy_nonexistent_id___"), limit(1));
     }
     if (ids.length === 1) {
-        return query(collection(db, collPath), where("employeeId", "==", ids[0]));
+        return query(collection(db, collPath), where("employeeId", "==", ids[0]), limit(maxItems));
     }
-    return query(collection(db, collPath), where("employeeId", "in", ids));
+    return query(collection(db, collPath), where("employeeId", "in", ids.slice(0, 30)), limit(maxItems));
 };
 
 export const subscribeToMyLeaveRequests = (employeeId: string | string[], callback: (reqs: LeaveRequest[]) => void) => {
@@ -214,26 +291,11 @@ export const fetchAccountUpdateRequestsPage = async (
 
 // --- Account Update Requests (Pending real-time stream scoped by site when restricted) ---
 export const subscribeToAccountUpdates = (callback: (reqs: AccountUpdateRequest[]) => void, allowedSiteIds?: string[]) => {
-    if (allowedSiteIds !== undefined && allowedSiteIds.length === 0) {
-        callback([]);
-        return () => {};
-    }
-    const constraints: QueryConstraint[] = [where('status', '==', 'Pending')];
-    if (allowedSiteIds && allowedSiteIds.length > 0 && allowedSiteIds.length <= 30) {
-        constraints.push(where('siteId', 'in', allowedSiteIds));
-    }
-    constraints.push(limit(200));
-
-    return onSnapshot(query(collection(db, ACCOUNT_UPD_COL), ...constraints), (snap) => {
-        let reqs = snap.docs.map(d => ({ ...d.data(), id: d.id } as AccountUpdateRequest));
-        if (allowedSiteIds && allowedSiteIds.length > 30) {
-            const siteSet = new Set(allowedSiteIds);
-            reqs = reqs.filter(r => r.siteId && siteSet.has(r.siteId));
-        }
-        log.log(`Synced ${reqs.length} pending account updates`);
-        callback(reqs);
-    }, (error) => {
-        log.error("Error subscribing to account updates:", error);
+    return subscribeSiteScopedCollection<AccountUpdateRequest>(ACCOUNT_UPD_COL, callback, {
+        allowedSiteIds,
+        baseConstraints: [where('status', '==', 'Pending')],
+        maxItems: 200,
+        logLabel: 'pending account updates'
     });
 };
 
@@ -263,14 +325,13 @@ export const updateAccountUpdateRequest = async (request: AccountUpdateRequest) 
     await logSystemAction(action, 'EMPLOYEES', `Account update request for ${request.employeeName} (${request.employeeId}) [${request.fieldLabel}] updated to ${request.status}`);
 };
 
-// --- Resignation Requests ---
-export const subscribeToResignationRequests = (callback: (reqs: ResignationRequest[]) => void) => {
-    return onSnapshot(collection(db, RESIGNATION_COL), (snap) => {
-        const reqs = snap.docs.map(d => ({ ...d.data(), id: d.id } as ResignationRequest));
-        log.log(`Synced ${reqs.length} resignations`);
-        callback(reqs);
-    }, (error) => {
-        log.error("Error subscribing to resignation requests:", error);
+// --- Resignation Requests (Pending real-time stream scoped & capped — COST-06) ---
+export const subscribeToResignationRequests = (callback: (reqs: ResignationRequest[]) => void, allowedSiteIds?: string[]) => {
+    return subscribeSiteScopedCollection<ResignationRequest>(RESIGNATION_COL, callback, {
+        allowedSiteIds,
+        baseConstraints: [where('status', '==', 'Pending')],
+        maxItems: 150,
+        logLabel: 'pending resignations'
     });
 };
 
@@ -331,39 +392,40 @@ export const fetchResignationRequestsByStatus = async (
 ): Promise<ResignationRequest[]> => {
     try {
         const colRef = collection(db, RESIGNATION_COL);
-        const constraints: QueryConstraint[] = [];
+        const baseConstraints: QueryConstraint[] = [];
 
         if (status !== 'ALL') {
-            constraints.push(where('status', '==', status));
+            baseConstraints.push(where('status', '==', status));
         }
 
-        if (allowedSiteIds.length > 0 && allowedSiteIds.length <= 10) {
-            constraints.push(where('siteId', 'in', allowedSiteIds));
+        if (allowedSiteIds && allowedSiteIds.length > 0) {
+            const chunks = chunkSiteIds(allowedSiteIds, 30);
+            const snaps = await Promise.all(
+                chunks.map(chunk =>
+                    getDocs(query(colRef, ...baseConstraints, where('siteId', 'in', chunk), limit(limitCount)))
+                )
+            );
+            const combined = snaps.flatMap(s => s.docs.map(d => ({ ...d.data(), id: d.id } as ResignationRequest)));
+            return Array.from(new Map(combined.map(r => [r.id, r])).values()).slice(0, limitCount);
         }
 
-        constraints.push(limit(limitCount));
-        const q = query(colRef, ...constraints);
+        const q = query(colRef, ...baseConstraints, limit(limitCount));
         const snap = await getDocs(q);
-
-        let results = snap.docs.map(d => ({ ...d.data(), id: d.id } as ResignationRequest));
-
-        if (allowedSiteIds.length > 10) {
-            const siteSet = new Set(allowedSiteIds);
-            results = results.filter(r => r.siteId && siteSet.has(r.siteId));
-        }
-
-        return results;
+        return snap.docs.map(d => ({ ...d.data(), id: d.id } as ResignationRequest));
     } catch (err) {
         log.error(`Error fetching resignation requests for status ${status}:`, err);
         return [];
     }
 };
 
-// --- Disciplinary Actions ---
-export const subscribeToDisciplinaryActions = (callback: (actions: DisciplinaryAction[]) => void) => {
-    return onSnapshot(collection(db, DISCIPLINARY_COL), (snap) => {
-        const actions = snap.docs.map(d => ({ ...d.data(), id: d.id } as DisciplinaryAction));
-        callback(actions);
+// --- Disciplinary Actions (Scoped & capped — COST-06) ---
+export const subscribeToDisciplinaryActions = (callback: (actions: DisciplinaryAction[]) => void, allowedSiteIds?: string[]) => {
+    return subscribeSiteScopedCollection<DisciplinaryAction>(DISCIPLINARY_COL, callback, {
+        allowedSiteIds,
+        globalOrderByField: 'date',
+        maxItems: 150,
+        sortMerged: (a, b) => new Date(b.date || 0).getTime() - new Date(a.date || 0).getTime(),
+        logLabel: 'disciplinary actions'
     });
 };
 

@@ -23,6 +23,7 @@ export interface WebsiteServiceData {
     careersSubtitle: string;
     careersPitch: string;
     careersBenefits: string[];
+    legalEffectiveDate?: string;
 }
 
 const DEFAULT_CONFIG: WebsiteServiceData = {
@@ -89,7 +90,8 @@ const DEFAULT_CONFIG: WebsiteServiceData = {
         'ESI Medical Insurance coverage for you and your family',
         'Complimentary uniform set and duty accessories',
         'Transparent digital attendance log and leaves tracking'
-    ]
+    ],
+    legalEffectiveDate: 'June 29, 2026'
 };
 
 let cachedWebsiteConfig: WebsiteServiceData | null = null;

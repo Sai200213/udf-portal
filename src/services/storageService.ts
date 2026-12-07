@@ -191,37 +191,67 @@ export const uploadFile = async (
 
 const SIGNED_URL_CACHE_PREFIX = 'udf_signed_url_v1_';
 const SIGNED_URL_TTL_MS = 25 * 60 * 1000; // 25 minutes
+// COST-08: In-memory O(1) cache + in-flight request deduplication (memory + sessionStorage only — never persisted to disk)
+const memSignedUrlCache = new Map<string, { url: string; expiresAt: number }>();
+const pendingUrlRequests = new Map<string, Promise<string>>();
+
+const getSignedUrlScope = (): string => auth.currentUser?.uid || 'anon';
+const getScopedKey = (path: string): string => `${getSignedUrlScope()}|${path}`;
+const getStorageCacheKey = (path: string): string => `${SIGNED_URL_CACHE_PREFIX}${getSignedUrlScope()}_${path}`;
+
+export const clearSignedUrlCache = (): void => {
+    memSignedUrlCache.clear();
+    pendingUrlRequests.clear();
+    if (typeof window === 'undefined') return;
+    try {
+        for (let i = sessionStorage.length - 1; i >= 0; i--) {
+            const k = sessionStorage.key(i);
+            if (k && k.startsWith(SIGNED_URL_CACHE_PREFIX)) {
+                sessionStorage.removeItem(k);
+            }
+        }
+    } catch {}
+};
 
 export const getCachedSignedUrl = (path: string): string | null => {
+    if (!path) return null;
+    const memKey = getScopedKey(path);
+    const memHit = memSignedUrlCache.get(memKey);
+    if (memHit) {
+        if (Date.now() < memHit.expiresAt) return memHit.url;
+        memSignedUrlCache.delete(memKey);
+    }
     if (typeof window === 'undefined') return null;
     try {
-        const raw = sessionStorage.getItem(SIGNED_URL_CACHE_PREFIX + path);
+        const raw = sessionStorage.getItem(getStorageCacheKey(path));
         if (!raw) return null;
         const entry = JSON.parse(raw);
         if (entry && entry.url && typeof entry.expiresAt === 'number' && Date.now() < entry.expiresAt) {
+            memSignedUrlCache.set(memKey, { url: entry.url, expiresAt: entry.expiresAt });
             return entry.url;
         }
+        sessionStorage.removeItem(getStorageCacheKey(path));
     } catch {}
     return null;
 };
 
 export const setCachedSignedUrl = (path: string, url: string): void => {
-    if (typeof window === 'undefined' || !path || !url) return;
+    if (!path || !url) return;
+    const expiresAt = Date.now() + SIGNED_URL_TTL_MS;
+    memSignedUrlCache.set(getScopedKey(path), { url, expiresAt });
+    if (typeof window === 'undefined') return;
     try {
-        sessionStorage.setItem(SIGNED_URL_CACHE_PREFIX + path, JSON.stringify({
-            url,
-            expiresAt: Date.now() + SIGNED_URL_TTL_MS
-        }));
+        sessionStorage.setItem(getStorageCacheKey(path), JSON.stringify({ url, expiresAt }));
     } catch {}
 };
 
 /**
- * Resolves a secure storage path by downloading it as a blob and returning a local Object URL or signed URL.
- * Checks sessionStorage cache first, then calls getSecureDocumentURL Cloud Function.
+ * Resolves a secure storage path by returning a cached/signed URL.
+ * Deduplicates simultaneous in-flight requests and caches per UID in memory + sessionStorage.
  */
 export const getSecureURL = async (storagePath: string | any): Promise<string> => {
     // Sanitize: extract storagePath from object if accidentally passed as {storagePath: '...'}
-    let resolvedPath: string = typeof storagePath === 'object' && storagePath !== null && 'storagePath' in storagePath
+    const resolvedPath: string = typeof storagePath === 'object' && storagePath !== null && 'storagePath' in storagePath
         ? storagePath.storagePath
         : (typeof storagePath === 'string' ? storagePath : '');
 
@@ -230,57 +260,75 @@ export const getSecureURL = async (storagePath: string | any): Promise<string> =
         return resolvedPath;
     }
 
-    // 0. Check sessionStorage cache first (0ms latency!)
+    // 0. Check memory + sessionStorage cache first (0ms latency)
     const cached = getCachedSignedUrl(resolvedPath);
     if (cached) {
         return cached;
     }
 
-    // Primary: Cloud Function getSecureDocumentURL (bypasses storage.rules deny-all — UDF-AUD-256)
-    try {
-        const getSecureDocFn = httpsCallable<{ storagePath: string }, { success: boolean; url: string }>(functions, 'getSecureDocumentURL');
-        const result = await getSecureDocFn({ storagePath: resolvedPath });
-        if (result.data?.success && result.data?.url) {
-            setCachedSignedUrl(resolvedPath, result.data.url);
-            return result.data.url;
-        }
-    } catch (cfError: any) {
-        // If file was relocated from employees/{id}/joining/... to onboarding/{id}/..., try signed URL for fallback path
-        if (resolvedPath.startsWith('employees/')) {
-            const parts = resolvedPath.split('/');
-            const joiningIdx = parts.indexOf('joining');
-            if (joiningIdx !== -1 && joiningIdx < parts.length - 1) {
-                const subPath = parts.slice(joiningIdx + 1).join('/');
-                const fallbackPath = `onboarding/${parts[1]}/${subPath}`;
-                try {
-                    const fallbackFn = httpsCallable<{ storagePath: string }, { success: boolean; url: string }>(functions, 'getSecureDocumentURL');
-                    const fallbackRes = await fallbackFn({ storagePath: fallbackPath });
-                    if (fallbackRes.data?.success && fallbackRes.data?.url) {
-                        setCachedSignedUrl(resolvedPath, fallbackRes.data.url);
-                        return fallbackRes.data.url;
+    // 1. Coalesce simultaneous callers asking for the exact same document
+    const scopeKey = getScopedKey(resolvedPath);
+    const inFlight = pendingUrlRequests.get(scopeKey);
+    if (inFlight) {
+        return inFlight;
+    }
+
+    const fetchPromise = (async (): Promise<string> => {
+        try {
+            const getSecureDocFn = httpsCallable<{ storagePath: string }, { success: boolean; url: string }>(functions, 'getSecureDocumentURL');
+            const result = await getSecureDocFn({ storagePath: resolvedPath });
+            if (result.data?.success && result.data?.url) {
+                setCachedSignedUrl(resolvedPath, result.data.url);
+                return result.data.url;
+            }
+        } catch {
+            // If file was relocated from employees/{id}/joining/... to onboarding/{id}/..., try signed URL for fallback path
+            if (resolvedPath.startsWith('employees/')) {
+                const parts = resolvedPath.split('/');
+                const joiningIdx = parts.indexOf('joining');
+                if (joiningIdx !== -1 && joiningIdx < parts.length - 1) {
+                    const subPath = parts.slice(joiningIdx + 1).join('/');
+                    const fallbackPath = `onboarding/${parts[1]}/${subPath}`;
+                    try {
+                        const fallbackFn = httpsCallable<{ storagePath: string }, { success: boolean; url: string }>(functions, 'getSecureDocumentURL');
+                        const fallbackRes = await fallbackFn({ storagePath: fallbackPath });
+                        if (fallbackRes.data?.success && fallbackRes.data?.url) {
+                            setCachedSignedUrl(resolvedPath, fallbackRes.data.url);
+                            return fallbackRes.data.url;
+                        }
+                    } catch {
+                        // ignore fallback failure
                     }
-                } catch {
-                    // ignore fallback failure
                 }
             }
         }
-    }
 
-    console.warn("Secure document unavailable at path:", resolvedPath);
-    return '';
+        console.warn("Secure document unavailable at path:", resolvedPath);
+        return '';
+    })();
+
+    pendingUrlRequests.set(scopeKey, fetchPromise);
+    try {
+        return await fetchPromise;
+    } finally {
+        if (pendingUrlRequests.get(scopeKey) === fetchPromise) {
+            pendingUrlRequests.delete(scopeKey);
+        }
+    }
 };
 
 /**
  * getBatchSignedURLs (CLOUD-8)
  * Fetches signed URLs for multiple paths in a single round-trip using getBatchSignedViewUrls Cloud Function.
- * Reads and updates the 25-minute sessionStorage cache to minimize cloud function cold starts.
+ * Reads and updates the 25-minute memory/sessionStorage cache and shares pending in-flight promises.
  */
 export const getBatchSignedURLs = async (storagePaths: (string | any)[]): Promise<Record<string, string>> => {
     const results: Record<string, string> = {};
-    const uncachedPaths: string[] = [];
+    const uncachedSet = new Set<string>();
+    const waitPromises: Array<[string, Promise<string>]> = [];
 
     for (const raw of storagePaths) {
-        let p: string = typeof raw === 'object' && raw !== null && 'storagePath' in raw
+        const p: string = typeof raw === 'object' && raw !== null && 'storagePath' in raw
             ? raw.storagePath
             : (typeof raw === 'string' ? raw : '');
         if (!p) continue;
@@ -291,42 +339,84 @@ export const getBatchSignedURLs = async (storagePaths: (string | any)[]): Promis
         const cached = getCachedSignedUrl(p);
         if (cached) {
             results[p] = cached;
+            continue;
+        }
+        const scopeKey = getScopedKey(p);
+        const existingInFlight = pendingUrlRequests.get(scopeKey);
+        if (existingInFlight) {
+            waitPromises.push([p, existingInFlight]);
         } else {
-            uncachedPaths.push(p);
+            uncachedSet.add(p);
         }
     }
 
-    if (uncachedPaths.length === 0) {
-        return results;
-    }
+    const uncachedPaths = Array.from(uncachedSet);
 
-    // Process uncached paths in chunks of 25
-    const CHUNK_SIZE = 25;
-    const batchFn = httpsCallable<{ storagePaths: string[] }, { success: boolean; urls: Record<string, string> }>(
-        functions,
-        'getBatchSignedViewUrls'
-    );
+    if (uncachedPaths.length > 0) {
+        // Process uncached paths in chunks of 25, registering per-path promises in pendingUrlRequests
+        const CHUNK_SIZE = 25;
+        const batchFn = httpsCallable<{ storagePaths: string[] }, { success: boolean; urls: Record<string, string> }>(
+            functions,
+            'getBatchSignedViewUrls'
+        );
 
-    for (let i = 0; i < uncachedPaths.length; i += CHUNK_SIZE) {
-        const chunk = uncachedPaths.slice(i, i + CHUNK_SIZE);
-        try {
-            const resp = await batchFn({ storagePaths: chunk });
-            if (resp.data?.success && resp.data.urls) {
-                for (const [pathKey, signedUrl] of Object.entries(resp.data.urls)) {
+        for (let i = 0; i < uncachedPaths.length; i += CHUNK_SIZE) {
+            const chunk = uncachedPaths.slice(i, i + CHUNK_SIZE);
+            const resolvers = new Map<string, (url: string) => void>();
+            const chunkPromises: Array<[string, Promise<string>]> = [];
+
+            for (const p of chunk) {
+                const scopeKey = getScopedKey(p);
+                let resFn!: (url: string) => void;
+                const prom = new Promise<string>((resolve) => {
+                    resFn = resolve;
+                });
+                resolvers.set(p, resFn);
+                pendingUrlRequests.set(scopeKey, prom);
+                chunkPromises.push([scopeKey, prom]);
+            }
+
+            try {
+                const resp = await batchFn({ storagePaths: chunk });
+                const urlsMap = (resp.data?.success && resp.data.urls) ? resp.data.urls : {};
+                for (const pathKey of chunk) {
+                    const signedUrl = urlsMap[pathKey] || '';
                     if (signedUrl) {
                         results[pathKey] = signedUrl;
                         setCachedSignedUrl(pathKey, signedUrl);
                     }
+                    resolvers.get(pathKey)?.(signedUrl);
+                }
+            } catch (batchErr) {
+                console.warn('[STORAGE] getBatchSignedURLs chunk error, falling back to sequential getSecureURL:', batchErr);
+                // Clear batch promises BEFORE calling getSecureURL so getSecureURL executes instead of awaiting itself
+                for (const [scopeKey, prom] of chunkPromises) {
+                    if (pendingUrlRequests.get(scopeKey) === prom) {
+                        pendingUrlRequests.delete(scopeKey);
+                    }
+                }
+                await Promise.all(chunk.map(async (p) => {
+                    let resolved = '';
+                    try {
+                        resolved = await getSecureURL(p);
+                        if (resolved) results[p] = resolved;
+                    } catch {}
+                    resolvers.get(p)?.(resolved);
+                }));
+            } finally {
+                for (const [scopeKey, prom] of chunkPromises) {
+                    if (pendingUrlRequests.get(scopeKey) === prom) {
+                        pendingUrlRequests.delete(scopeKey);
+                    }
                 }
             }
-        } catch (batchErr) {
-            console.warn('[STORAGE] getBatchSignedURLs chunk error, falling back to sequential getSecureURL:', batchErr);
-            await Promise.all(chunk.map(async (p) => {
-                try {
-                    const u = await getSecureURL(p);
-                    if (u) results[p] = u;
-                } catch {}
-            }));
+        }
+    }
+
+    if (waitPromises.length > 0) {
+        const awaited = await Promise.all(waitPromises.map(async ([p, prom]) => [p, await prom.catch(() => '')] as const));
+        for (const [p, url] of awaited) {
+            if (url) results[p] = url;
         }
     }
 
@@ -334,10 +424,10 @@ export const getBatchSignedURLs = async (storagePaths: (string | any)[]): Promis
 };
 
 /**
- * Downloads a file at storagePath as a Blob via getSecureDocumentURL signed URL (UDF-AUD-256).
+ * Downloads a file at storagePath as a Blob via cached/deduped getSecureURL (UDF-AUD-256 + COST-08).
  */
 export const getSecureBlob = async (storagePath: string | any): Promise<Blob> => {
-    let resolvedPath: string = typeof storagePath === 'object' && storagePath !== null && 'storagePath' in storagePath
+    const resolvedPath: string = typeof storagePath === 'object' && storagePath !== null && 'storagePath' in storagePath
         ? storagePath.storagePath
         : (typeof storagePath === 'string' ? storagePath : '');
 
@@ -345,18 +435,15 @@ export const getSecureBlob = async (storagePath: string | any): Promise<Blob> =>
         throw new Error('Empty storage path provided to getSecureBlob');
     }
 
-    // If it's already a blob/http URL
     if (resolvedPath.startsWith('blob:') || resolvedPath.startsWith('http')) {
         const resp = await fetch(resolvedPath);
         if (!resp.ok) throw new Error(`HTTP error fetching blob: ${resp.status}`);
         return await resp.blob();
     }
 
-    // Strictly use secure Cloud Function signed URL (storage.rules denies direct client reads)
-    const getSecureDocFn = httpsCallable<{ storagePath: string }, { success: boolean; url: string }>(functions, 'getSecureDocumentURL');
-    const result = await getSecureDocFn({ storagePath: resolvedPath });
-    if (result.data?.success && result.data?.url) {
-        const resp = await fetch(result.data.url);
+    const signedUrl = await getSecureURL(resolvedPath);
+    if (signedUrl) {
+        const resp = await fetch(signedUrl);
         if (resp.ok) {
             return await resp.blob();
         }

@@ -1,6 +1,7 @@
 import { httpsCallable } from 'firebase/functions';
 import { functions } from '../firebase/config';
 import { logSystemAction } from './auditService';
+import { invalidateConfigCache, setCachedConfig } from './configCache';
 
 export interface CreateStaffUserData {
     email: string;
@@ -31,6 +32,7 @@ export const createStaffUser = async (data: CreateStaffUserData): Promise<Create
                 const createFn = httpsCallable<CreateStaffUserData, CreateStaffResult>(functions, 'createStaffUser');
         const result = await createFn(data);
         if (result.data?.success) {
+            invalidateConfigCache('staff_accounts');
             await logSystemAction('CREATE', 'STAFF', `Created staff user "${data.name}" (${data.email}, @${data.username}) with role ID: ${data.roleId}`);
         }
         return result.data;
@@ -48,6 +50,7 @@ export const deleteStaffUser = async (uid: string): Promise<DeleteStaffResult> =
                 const deleteFn = httpsCallable<{ uid: string }, DeleteStaffResult>(functions, 'deleteStaffUser');
         const result = await deleteFn({ uid });
         if (result.data?.success) {
+            invalidateConfigCache('staff_accounts');
             await logSystemAction('DELETE', 'STAFF', `Deleted staff user account with UID: ${uid}`);
         }
         return result.data;
@@ -75,6 +78,7 @@ export const setStaffUserStatus = async (uid: string, isDisabled: boolean): Prom
                 const setStatusFn = httpsCallable<{ uid: string; isDisabled: boolean }, SetStaffUserStatusResult>(functions, 'setStaffUserStatus');
         const result = await setStatusFn({ uid, isDisabled });
         if (result.data?.success) {
+            invalidateConfigCache('staff_accounts');
             await logSystemAction('STATUS_CHANGE', 'STAFF', `${isDisabled ? 'Disabled' : 'Enabled'} staff account (UID: ${uid})`);
         }
         return result.data;
@@ -136,6 +140,12 @@ export const updateStaffUserServer = async (payload: UpdateStaffUserPayload): Pr
         { success: boolean; uid: string; emailChanged: boolean; updatedSites?: any[] | null }
     >(functions, 'updateStaffUserServer');
     const result = await updateFn(payload);
+    if (result.data?.success) {
+        invalidateConfigCache('staff_accounts');
+        if (Array.isArray(result.data.updatedSites)) {
+            setCachedConfig('sites', result.data.updatedSites);
+        }
+    }
     return result.data;
 };
 
@@ -162,6 +172,9 @@ export const updateStaffUserOverridesServer = async (
         permissionOverrides: payload.permissionOverrides || {},
         allowedPrefillFieldIds: payload.allowedPrefillFieldIds || []
     });
+    if (result.data?.success) {
+        invalidateConfigCache('staff_accounts');
+    }
     return result.data;
 };
 

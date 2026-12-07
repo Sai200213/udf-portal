@@ -4,7 +4,7 @@ import { Notification, UserType } from '../../types';
 import { AppView } from '../../App';
 import { db, functions } from '../firebase/config';
 import { httpsCallable } from 'firebase/functions';
-import { collection, doc, query, where, limit, onSnapshot, setDoc, updateDoc, writeBatch, serverTimestamp, arrayUnion } from 'firebase/firestore';
+import { collection, doc, query, where, orderBy, limit, onSnapshot, setDoc, updateDoc, writeBatch, serverTimestamp, arrayUnion } from 'firebase/firestore';
 import { useAuth } from '../context/AuthContext';
 
 interface NotificationContextType {
@@ -34,80 +34,116 @@ export const NotificationProvider: React.FC<{ children: ReactNode }> = ({ childr
             (user as any).roleId === 'role-super-admin' ||
             (user as any).roleId === 'super-admin'
         );
-        const targetIds = [user.id];
+        // Primary targets verified directly via token claims in firestore.rules (combinable into 1 `in` listener)
+        const targetSet = new Set<string>([user.id]);
         if (isGlobalAdmin) {
-            targetIds.push('all_admins', 'admin');
+            targetSet.add('all_admins');
+            targetSet.add('admin');
         }
-        if ((user as any).roleId && (user as any).roleId !== 'guest' && (user as any).roleId !== 'candidate') {
-            const roleTarget = `ROLE:${(user as any).roleId}`;
-            if (!targetIds.includes(roleTarget)) {
-                targetIds.push(roleTarget);
-            }
+        if (user.type === UserType.ADMIN && (user as any).roleId && (user as any).roleId !== 'guest' && (user as any).roleId !== 'candidate') {
+            targetSet.add(`ROLE:${(user as any).roleId}`);
         }
         if (user.type === UserType.EMPLOYEE || (user as any).isEmployee) {
-            if (!targetIds.includes('ROLE:employee')) {
-                targetIds.push('ROLE:employee');
-            }
+            targetSet.add('ROLE:employee');
         }
-        if (user.employeeId && !targetIds.includes(user.employeeId)) {
-            targetIds.push(user.employeeId);
-        }
-        if (user.portalId && !targetIds.includes(user.portalId)) {
-            targetIds.push(user.portalId);
+        if (user.employeeId) {
+            targetSet.add(user.employeeId);
         }
 
-        // Keep targetIds within Firestore limit (max 10)
-        const activeTargets = targetIds.slice(0, 10);
+        // Firestore `in` queries allow up to 10 values and cut 3-4 listeners down to 1 single stream
+        const primaryTargets = Array.from(targetSet).slice(0, 10);
+        const needsSeparatePortalListener = Boolean(
+            user.portalId && !targetSet.has(user.portalId)
+        );
 
         const unsubscribers: (() => void)[] = [];
-        const perTargetMaps = new Map<string, Map<string, Notification>>();
+        const perStreamMaps = new Map<string, Map<string, Notification>>();
 
-        activeTargets.forEach((targetId) => {
-            const q = query(
-                collection(db, 'notifications'),
-                where('targetUserId', '==', targetId),
-                limit(50)
-            );
+        const buildNotificationsList = (snapshot: any): Map<string, Notification> => {
+            const nextMap = new Map<string, Notification>();
+            snapshot.forEach((docSnap: any) => {
+                const data = docSnap.data();
+                const readByList: string[] = Array.isArray(data.readBy) ? data.readBy : [];
+                const isRead = Boolean(data.read) ||
+                    (readByList.includes(user.id)) ||
+                    Boolean(user.employeeId && readByList.includes(user.employeeId)) ||
+                    Boolean(user.portalId && readByList.includes(user.portalId));
 
-            const unsub = onSnapshot(q, (snapshot) => {
-                const targetMap = new Map<string, Notification>();
-                snapshot.forEach((docSnap) => {
-                    const data = docSnap.data();
-                    const readByList: string[] = Array.isArray(data.readBy) ? data.readBy : [];
-                    const isRead = Boolean(data.read) || 
-                        (readByList.includes(user.id)) ||
-                        Boolean(user.employeeId && readByList.includes(user.employeeId)) ||
-                        Boolean(user.portalId && readByList.includes(user.portalId));
-
-                    targetMap.set(docSnap.id, {
-                        id: docSnap.id,
-                        targetUserId: data.targetUserId,
-                        type: data.type || 'info',
-                        message: data.message || '',
-                        read: isRead,
-                        readBy: readByList,
-                        timestamp: data.timestamp || new Date().toISOString(),
-                        link: data.link
-                    });
+                nextMap.set(docSnap.id, {
+                    id: docSnap.id,
+                    targetUserId: data.targetUserId,
+                    type: data.type || 'info',
+                    message: data.message || '',
+                    read: isRead,
+                    readBy: readByList,
+                    timestamp: data.timestamp || new Date().toISOString(),
+                    link: data.link
                 });
-
-                // Replace strictly this listener's slice so removals never clobber other targets (UDF-AUD-409)
-                perTargetMaps.set(targetId, targetMap);
-
-                const merged = new Map<string, Notification>();
-                perTargetMaps.forEach((m) => {
-                    m.forEach((val, key) => merged.set(key, val));
-                });
-
-                const list = Array.from(merged.values());
-                list.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
-                setNotifications(list);
-            }, (err) => {
-                console.warn(`Notifications subscription listener warning for target ${targetId}:`, err);
             });
+            return nextMap;
+        };
 
-            unsubscribers.push(unsub);
-        });
+        const emitMergedNotifications = (streamKey: string, streamMap: Map<string, Notification>) => {
+            perStreamMaps.set(streamKey, streamMap);
+            const merged = new Map<string, Notification>();
+            perStreamMaps.forEach((m) => {
+                m.forEach((val, key) => merged.set(key, val));
+            });
+            const list = Array.from(merged.values());
+            list.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+            setNotifications(list.slice(0, 25));
+        };
+
+        const subscribeStream = (streamKey: string, qPrimary: any, qFallback?: any) => {
+            let active = true;
+            let currentUnsub: (() => void) | null = null;
+
+            const attach = (qToRun: any, allowFallback: boolean) => {
+                currentUnsub = onSnapshot(qToRun, (snapshot: any) => {
+                    if (!active) return;
+                    emitMergedNotifications(streamKey, buildNotificationsList(snapshot));
+                }, (err: any) => {
+                    if (allowFallback && qFallback && (err?.code === 'failed-precondition' || String(err?.message || '').toLowerCase().includes('index'))) {
+                        attach(qFallback, false);
+                        return;
+                    }
+                    console.warn(`Notifications subscription listener warning (${streamKey}):`, err);
+                });
+            };
+
+            attach(qPrimary, Boolean(qFallback));
+            unsubscribers.push(() => {
+                active = false;
+                if (currentUnsub) {
+                    try { currentUnsub(); } catch {}
+                }
+            });
+        };
+
+        const primaryQuery = primaryTargets.length === 1
+            ? query(collection(db, 'notifications'), where('targetUserId', '==', primaryTargets[0]), orderBy('createdAt', 'desc'), limit(20))
+            : query(collection(db, 'notifications'), where('targetUserId', 'in', primaryTargets), orderBy('createdAt', 'desc'), limit(20));
+
+        const primaryFallbackQuery = primaryTargets.length === 1
+            ? query(collection(db, 'notifications'), where('targetUserId', '==', primaryTargets[0]), limit(20))
+            : query(collection(db, 'notifications'), where('targetUserId', 'in', primaryTargets), limit(20));
+
+        subscribeStream('primary', primaryQuery, primaryFallbackQuery);
+
+        if (needsSeparatePortalListener && user.portalId) {
+            const portalQ = query(
+                collection(db, 'notifications'),
+                where('targetUserId', '==', user.portalId),
+                orderBy('createdAt', 'desc'),
+                limit(10)
+            );
+            const portalFallbackQ = query(
+                collection(db, 'notifications'),
+                where('targetUserId', '==', user.portalId),
+                limit(10)
+            );
+            subscribeStream('portal', portalQ, portalFallbackQ);
+        }
 
         return () => {
             unsubscribers.forEach(u => u());

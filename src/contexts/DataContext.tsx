@@ -2,6 +2,7 @@ import log from "@/src/utils/logger";
 import { db, auth } from '../firebase/config';
 import { doc, onSnapshot, query, collection, where } from 'firebase/firestore';
 import React, { createContext, useContext, useState, useEffect, useCallback, useMemo, useRef, ReactNode } from 'react';
+import { useLocation } from 'react-router-dom';
 import {
     SubmittedFormData,
     LeaveRequest,
@@ -131,6 +132,7 @@ const DataContext = createContext<DataContextType | undefined>(undefined);
 
 export const DataProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
     const { user, loading: authLoading } = useAuth();
+    const location = useLocation();
     const [submittedForms, setSubmittedForms] = useState<SubmittedFormData[]>([]);
     const [leaveRequests, setLeaveRequests] = useState<LeaveRequest[]>([]);
     const [accountUpdateRequests, setAccountUpdateRequests] = useState<AccountUpdateRequest[]>([]);
@@ -204,16 +206,69 @@ export const DataProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         return Array.from(new Set([...managed, ...supervised]));
     }, [user, staffUsers, sites, isSuperAdmin, userRoleObj]);
 
-    // Session Caching & On-Demand Subscription Manager (Phase 2 & 3)
+    // Session Caching & On-Demand Subscription Manager (Phase 2 & 3 + COST-03/06)
     const subscribedModulesRef = useRef<Set<string>>(new Set());
     const dynamicUnsubsRef = useRef<(() => void)[]>([]);
+    const empQueryIdsRef = useRef<string[]>([]);
+
+    useEffect(() => {
+        if (!user || (user as any).type !== 'Employee') {
+            empQueryIdsRef.current = [];
+            return;
+        }
+        const emp = employees[0] as any;
+        empQueryIdsRef.current = Array.from(new Set([
+            (user as any).portalId,
+            (user as any).employeeId,
+            user.id,
+            emp?.id,
+            emp?.portalId,
+            emp?.employeeId
+        ].filter(Boolean))) as string[];
+    }, [user, employees]);
 
     const ensureModuleSubscribed = useCallback((moduleId: 'LEAVES' | 'ACCOUNT_UPDATES' | 'DISCIPLINE' | 'RESIGNATIONS' | 'DRAFTS') => {
-        if (!user || (user as any).type !== 'Admin') return;
-        if (subscribedModulesRef.current.has(moduleId)) return;
-        subscribedModulesRef.current.add(moduleId);
+        if (!user) return;
+        const userType = (user as any).type;
+        if (userType !== 'Admin' && userType !== 'Employee') return;
+        const cacheKey = `${userType}:${moduleId}`;
+        if (subscribedModulesRef.current.has(cacheKey)) return;
+        subscribedModulesRef.current.add(cacheKey);
 
-        log.log(`[DataContext] On-demand subscribing to module: ${moduleId}`);
+        log.log(`[DataContext] On-demand subscribing (${userType}) to module: ${moduleId}`);
+
+        if (userType === 'Employee') {
+            const queryIds = empQueryIdsRef.current.length > 0
+                ? empQueryIdsRef.current
+                : ([(user as any).portalId, (user as any).employeeId, user.id].filter(Boolean) as string[]);
+
+            if (moduleId === 'LEAVES') {
+                const unsub = subscribeToMyLeaveRequests(queryIds, (reqs) => {
+                    log.log(`[DataContext] Received ${reqs.length} personal leave requests (on-demand)`);
+                    setLeaveRequests(reqs);
+                });
+                dynamicUnsubsRef.current.push(unsub);
+            } else if (moduleId === 'ACCOUNT_UPDATES') {
+                const unsub = subscribeToMyAccountUpdates(queryIds, (reqs) => {
+                    log.log(`[DataContext] Received ${reqs.length} personal account updates (on-demand)`);
+                    setAccountUpdateRequests(reqs);
+                });
+                dynamicUnsubsRef.current.push(unsub);
+            } else if (moduleId === 'RESIGNATIONS') {
+                const unsub = subscribeToMyResignations(queryIds, (reqs) => {
+                    log.log(`[DataContext] Received ${reqs.length} personal resignations (on-demand)`);
+                    setResignationRequests(reqs);
+                });
+                dynamicUnsubsRef.current.push(unsub);
+            } else if (moduleId === 'DISCIPLINE') {
+                const unsub = subscribeToMyDisciplinaryActions(queryIds, (actions) => {
+                    log.log(`[DataContext] Received ${actions.length} personal disciplinary actions (on-demand)`);
+                    setDisciplinaryActions(actions);
+                });
+                dynamicUnsubsRef.current.push(unsub);
+            }
+            return;
+        }
 
         if (moduleId === 'LEAVES') {
             const hasLeaveGlobal = isSuperAdmin ||
@@ -240,16 +295,28 @@ export const DataProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
             }, hasUpdateGlobal ? undefined : staffAssignedSiteIds);
             dynamicUnsubsRef.current.push(unsub);
         } else if (moduleId === 'DISCIPLINE') {
+            const hasDisciplineGlobal = isSuperAdmin ||
+                hasPermission(Permission.DISCIPLINE_VIEW_SCOPE_ALL) ||
+                hasPermission(Permission.EMPLOYEES_VIEW_SCOPE_ALL) ||
+                hasPermission(Permission.SUBMISSIONS_VIEW_SCOPE_ALL) ||
+                hasPermission(Permission.MANAGE_SITES) ||
+                hasPermission('MANAGE_ALL_SITES' as Permission);
             const unsub = subscribeToDisciplinaryActions((actions) => {
                 log.log(`[DataContext] Received ${actions.length} disciplinary actions (on-demand)`);
                 setDisciplinaryActions(actions);
-            });
+            }, hasDisciplineGlobal ? undefined : staffAssignedSiteIds);
             dynamicUnsubsRef.current.push(unsub);
         } else if (moduleId === 'RESIGNATIONS') {
+            const hasResigGlobal = isSuperAdmin ||
+                hasPermission(Permission.RESIGNATIONS_VIEW_SCOPE_ALL) ||
+                hasPermission(Permission.EMPLOYEES_VIEW_SCOPE_ALL) ||
+                hasPermission(Permission.SUBMISSIONS_VIEW_SCOPE_ALL) ||
+                hasPermission(Permission.MANAGE_SITES) ||
+                hasPermission('MANAGE_ALL_SITES' as Permission);
             const unsub = subscribeToResignationRequests((reqs) => {
                 log.log(`[DataContext] Received ${reqs.length} resignations (on-demand)`);
                 setResignationRequests(reqs);
-            });
+            }, hasResigGlobal ? undefined : staffAssignedSiteIds);
             dynamicUnsubsRef.current.push(unsub);
         } else if (moduleId === 'DRAFTS') {
             const unsub = subscribeToDrafts((drafts) => {
@@ -527,58 +594,35 @@ export const DataProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         if ((user as any).type === 'Admin') {
             log.log('[DataContext] User is Admin (drafts & resignations loaded on-demand via ensureModuleSubscribed)');
         } else if ((user as any).type === 'Employee') {
-            log.log('[DataContext] User is Employee, subscribing to personal data...');
+            log.log('[DataContext] User is Employee, loading canonical personal record (COST-03 lazy tabs)...');
             const employeeId = (user as any).employeeId;
             const portalId = (user as any).portalId;
-            const queryIds = [portalId, employeeId, user.id].filter(Boolean) as string[];
             const firebaseUid = auth.currentUser?.uid;
             const lookupKey = portalId && portalId !== employeeId ? portalId : (firebaseUid || user.id);
 
-            // Use UID/linkedUid/docId subscription to comply with firestore.rules (UDF-AUD-08)
-            unsubEmployees = subscribeToEmployeeByUid(lookupKey, (emp) => {
-                if (emp) {
-                    log.log('[DataContext] Received personal employee record');
-                    setEmployees([emp]);
-                }
-            });
-            if (portalId && portalId !== lookupKey) {
-                unsubFallbackEmp = onSnapshot(doc(db, 'employees', portalId), (docSnap) => {
-                    if (docSnap.exists()) {
-                        setEmployees([{ id: docSnap.id, ...docSnap.data() } as unknown as FirestoreEmployee]);
+            let hasSubFallback = false;
+            unsubEmployees = subscribeToEmployeeByUid(
+                lookupKey,
+                (emp) => {
+                    if (emp) {
+                        log.log('[DataContext] Received personal employee record');
+                        setEmployees([emp]);
+                    } else if (!hasSubFallback) {
+                        hasSubFallback = true;
+                        unsubSubmissions = subscribeToSubmissionsByUid(user.id, (subs) => {
+                            if (subs.length > 0) {
+                                log.log(`[DataContext] Received personal submission: ${subs[0].id}`);
+                                setSubmittedForms(subs.map((d: any) => ({
+                                    ...d,
+                                    data: d.formData || d.data,
+                                    submissionDate: typeof d.timestamp === 'object' ? new Date().toISOString() : d.timestamp,
+                                } as any)));
+                            }
+                        });
                     }
-                }, () => {});
-            }
-
-            unsubSubmissions = subscribeToSubmissionsByUid(user.id, (subs) => {
-                if (subs.length > 0) {
-                    log.log(`[DataContext] Received personal submission: ${subs[0].id}`);
-                    setSubmittedForms(subs.map((d: any) => ({
-                        ...d,
-                        data: d.formData || d.data,
-                        submissionDate: typeof d.timestamp === 'object' ? new Date().toISOString() : d.timestamp,
-                    } as any)));
-                }
-            });
-
-            unsubLeaves = subscribeToMyLeaveRequests(queryIds, (reqs) => {
-                log.log(`[DataContext] Received ${reqs.length} personal leave requests`);
-                setLeaveRequests(reqs);
-            });
-
-            unsubAccountUpdates = subscribeToMyAccountUpdates(queryIds, (reqs) => {
-                log.log(`[DataContext] Received ${reqs.length} personal account updates`);
-                setAccountUpdateRequests(reqs);
-            });
-
-            unsubResignations = subscribeToMyResignations(queryIds, (reqs) => {
-                log.log(`[DataContext] Received ${reqs.length} personal resignations`);
-                setResignationRequests(reqs);
-            });
-
-            unsubDisciplinary = subscribeToMyDisciplinaryActions(queryIds, (actions) => {
-                log.log(`[DataContext] Received ${actions.length} personal disciplinary actions`);
-                setDisciplinaryActions(actions);
-            });
+                },
+                portalId
+            );
         }
 
         // --- Role Subscriptions (Restricted to authenticated users) ---
@@ -611,34 +655,43 @@ export const DataProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         };
     }, [user, authLoading]);
 
-    // 1b. Public Metadata Subscriptions (Sites, Form Sections, Portal Config)
-    // These documents are under /settings/{docId} which are publicly readable.
-    // They must be loaded on mount so onboarding, guest applicants, and public visitors receive real Firestore configuration.
+    // 1b. Public Metadata Loads (Sites, Form Sections, Portal Config — COST-02 cached 15m, skipped on marketing pages)
+    // Loaded on-demand via getDoc/localStorage cache only on portals/forms that actually consume them.
+    const appTarget = (import.meta as any).env?.VITE_APP_TARGET;
+    const needsPublicStructuralData =
+        Boolean(user) ||
+        appTarget === 'admin' ||
+        appTarget === 'employee' ||
+        /^\/(join|apply|correct-details|claim-profile|setup-account|careers|vacancies|login|admin|employee)/i.test(location.pathname);
+
     useEffect(() => {
-        log.log('[DataContext] Subscribing to public structural data (sites, sections, portalConfig)...');
+        if (!needsPublicStructuralData) {
+            setIsSitesLoaded(true);
+            return;
+        }
+        log.log('[DataContext] Loading cached public structural data (sites, sections, portalConfig)...');
         const unsubSites = subscribeToSites((s) => {
-            log.log(`[DataContext] Received ${s.length} sites`);
+            log.log(`[DataContext] Loaded ${s.length} sites`);
             setSites(s);
             setIsSitesLoaded(true);
         });
 
         const unsubSections = subscribeToFormSections((sec) => {
-            log.log(`[DataContext] Received ${sec.length} form sections`);
+            log.log(`[DataContext] Loaded ${sec.length} form sections`);
             setSections(sec);
         });
 
         const unsubPortalConfig = subscribeToPortalConfig((cfg) => {
-            log.log(`[DataContext] Received portal config`);
+            log.log(`[DataContext] Loaded portal config`);
             setPortalConfig(cfg);
         });
 
         return () => {
-            log.log('[DataContext] Cleaning up public structural subscriptions...');
             unsubSites();
             unsubSections();
             unsubPortalConfig();
         };
-    }, []);
+    }, [needsPublicStructuralData]);
 
     // 1c. Authenticated Internal Settings Subscriptions (Leave Policy, Workflows, Editable Fields)
     // Protected by Firestore rules (allow read: if isAuthenticated()); subscribed only when a user is signed in

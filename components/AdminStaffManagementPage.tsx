@@ -13,8 +13,9 @@ import { createStaffUser, deleteStaffUser, setStaffUserStatus, resetStaffUserPas
 import { auth } from '../src/firebase/config';
 import { sendPasswordResetEmail } from 'firebase/auth';
 import { db } from '../src/firebase/config';
-import { collection, getDocs, query, where, doc, getDoc, updateDoc, setDoc, deleteDoc, writeBatch, runTransaction } from 'firebase/firestore';
+import { collection, getDocs, getCountFromServer, query, where, limit, doc, getDoc, updateDoc, setDoc, deleteDoc, writeBatch, runTransaction } from 'firebase/firestore';
 import { SETTINGS_COLLECTION } from '../src/services/adminService';
+import { getSites } from '../src/services/siteService';
 import { moveToRecycleBin } from '../src/services/recycleBinService';
 import { showUndoToast } from '../src/utils/undoToast';
 
@@ -85,11 +86,11 @@ const AdminStaffManagementPage: React.FC<AdminStaffManagementPageProps> = ({
   const [permanentAuthPurge, setPermanentAuthPurge] = useState(false);
   interface DeleteLinks {
     sites: { id: string; name: string }[];
-    employees: { id: string; name: string }[];
-    submissions: { id: string; name: string }[];
+    employeeCount: number;
+    submissionCount: number;
   }
-  const [deleteLinks, setDeleteLinks] = useState<DeleteLinks>({ sites: [], employees: [], submissions: [] });
-  const hasLinks = deleteLinks.sites.length > 0 || deleteLinks.employees.length > 0 || deleteLinks.submissions.length > 0;
+  const [deleteLinks, setDeleteLinks] = useState<DeleteLinks>({ sites: [], employeeCount: 0, submissionCount: 0 });
+  const hasLinks = deleteLinks.sites.length > 0 || deleteLinks.employeeCount > 0 || deleteLinks.submissionCount > 0;
 
   // Active sites list
   const activeSites = useMemo(() => {
@@ -537,45 +538,33 @@ const AdminStaffManagementPage: React.FC<AdminStaffManagementPageProps> = ({
         newSourceSites = (transferSourceStaff.sitesManaged || []).filter(id => !sourceSiteIds.includes(id));
       }
 
-      // Atomic Firestore transaction across target staff, source staff, and settings/sites (UDF-AUD-292)
-      let resultingSites: Site[] | null = null;
-      await runTransaction(db, async (tx) => {
-        const sitesDocRef = doc(db, SETTINGS_COLLECTION, 'sites');
-        const sitesSnap = await tx.get(sitesDocRef);
-
-        tx.update(doc(db, 'staff_accounts', targetStaff.id), {
-          sitesManaged: newTargetSites
-        });
-
-        if (transferMode === 'REPLACE') {
-          tx.update(doc(db, 'staff_accounts', transferSourceStaff.id), {
-            sitesManaged: newSourceSites
-          });
-        }
-
-        if (sitesSnap.exists()) {
-          const currentSites: Site[] = sitesSnap.data().sites || [];
-          const updatedSites = currentSites.map(s => {
-            if (sourceSiteIds.includes(s.id)) {
-              let sSupervisorIds = Array.isArray(s.supervisorIds) ? [...s.supervisorIds] : (s.supervisorId ? [s.supervisorId] : []);
-              if (!sSupervisorIds.includes(targetStaff.id)) {
-                sSupervisorIds.push(targetStaff.id);
-              }
-              if (transferMode === 'REPLACE') {
-                sSupervisorIds = sSupervisorIds.filter(id => id !== transferSourceStaff.id);
-              }
-              return {
-                ...s,
-                supervisorId: transferMode === 'REPLACE' ? targetStaff.id : (s.supervisorId || targetStaff.id),
-                supervisorIds: sSupervisorIds
-              };
-            }
-            return s;
-          });
-          tx.update(sitesDocRef, { sites: updatedSites });
-          resultingSites = updatedSites;
-        }
+      // Execute server-validated atomic updates via updateStaffUserServer (UDF-AUD-292, UDF-AUD-490)
+      const targetRes = await updateStaffUserServer({
+        uid: targetStaff.id,
+        name: targetStaff.name,
+        email: targetStaff.email,
+        username: targetStaff.username,
+        roleId: targetStaff.roleId,
+        sitesManaged: newTargetSites,
+        allowedPrefillFieldIds: targetStaff.allowedPrefillFieldIds ?? []
       });
+
+      let resultingSites: Site[] | null = targetRes?.updatedSites || null;
+
+      if (transferMode === 'REPLACE') {
+        const sourceRes = await updateStaffUserServer({
+          uid: transferSourceStaff.id,
+          name: transferSourceStaff.name,
+          email: transferSourceStaff.email,
+          username: transferSourceStaff.username,
+          roleId: transferSourceStaff.roleId,
+          sitesManaged: newSourceSites,
+          allowedPrefillFieldIds: transferSourceStaff.allowedPrefillFieldIds ?? []
+        });
+        if (sourceRes?.updatedSites) {
+          resultingSites = sourceRes.updatedSites;
+        }
+      }
 
       if (resultingSites && setSites) {
         setSites(resultingSites);
@@ -623,19 +612,17 @@ const AdminStaffManagementPage: React.FC<AdminStaffManagementPageProps> = ({
     setStaffToDelete(id);
     setPermanentAuthPurge(false);
     setIsCheckingLinks(true);
-    setDeleteLinks({ sites: [], employees: [], submissions: [] });
+    setDeleteLinks({ sites: [], employeeCount: 0, submissionCount: 0 });
     setIsConfirmModalOpen(true);
 
     try {
-      const links: DeleteLinks = { sites: [], employees: [], submissions: [] };
+      const links: DeleteLinks = { sites: [], employeeCount: 0, submissionCount: 0 };
 
-      // 1. Check sites (combine settings/sites supervisor links and staff.sitesManaged)
+      // 1. Check sites using cached getSites() (COST-02)
       try {
         const staffObj = staffUsers.find(s => s.id === id);
         const managedIds = new Set(Array.isArray(staffObj?.sitesManaged) ? staffObj!.sitesManaged : []);
-        const sitesDocRef = doc(db, SETTINGS_COLLECTION, 'sites');
-        const sitesSnap = await getDoc(sitesDocRef);
-        const allSites: Site[] = sitesSnap.exists() ? (sitesSnap.data().sites || []) : sites;
+        const allSites: Site[] = await getSites().catch(() => sites || []);
         allSites.forEach(site => {
           const linkedOnSite = site.supervisorId === id || (Array.isArray(site.supervisorIds) && site.supervisorIds.includes(id));
           if (linkedOnSite || managedIds.has(site.id)) {
@@ -644,18 +631,18 @@ const AdminStaffManagementPage: React.FC<AdminStaffManagementPageProps> = ({
         });
       } catch (_) { /* ignore */ }
 
-      // 2. Check active employees
+      // 2. Count linked employees via server aggregation (COST-06)
       try {
         const empQ = query(collection(db, 'employees'), where('supervisorId', '==', id));
-        const empSnap = await getDocs(empQ);
-        empSnap.forEach(d => links.employees.push({ id: d.id, name: d.data().name || d.id }));
+        const empCountSnap = await getCountFromServer(empQ);
+        links.employeeCount = empCountSnap.data().count;
       } catch (_) { /* ignore */ }
 
-      // 3. Check onboarding submissions
+      // 3. Count linked onboarding submissions via server aggregation (COST-06)
       try {
         const subQ = query(collection(db, 'onboarding_submissions'), where('assignedStaffId', '==', id));
-        const subSnap = await getDocs(subQ);
-        subSnap.forEach(d => links.submissions.push({ id: d.id, name: d.data().employeeName || d.id }));
+        const subCountSnap = await getCountFromServer(subQ);
+        links.submissionCount = subCountSnap.data().count;
       } catch (_) { /* ignore */ }
 
       setDeleteLinks(links);
@@ -687,7 +674,7 @@ const AdminStaffManagementPage: React.FC<AdminStaffManagementPageProps> = ({
               ...deleteLinks.sites.map(s => s.id),
               ...(Array.isArray(staffObj?.sitesManaged) ? staffObj.sitesManaged : [])
             ])).filter(Boolean),
-            linkedEmployeesCount: deleteLinks.employees.length
+            linkedEmployeesCount: deleteLinks.employeeCount
           }
         });
       }
@@ -717,9 +704,9 @@ const AdminStaffManagementPage: React.FC<AdminStaffManagementPageProps> = ({
           }
         }
 
-        if (deleteLinks.employees.length > 0) {
+        if (deleteLinks.employeeCount > 0) {
           try {
-            const empQ = query(collection(db, 'employees'), where('supervisorId', '==', staffToDelete));
+            const empQ = query(collection(db, 'employees'), where('supervisorId', '==', staffToDelete), limit(450));
             const empSnap = await getDocs(empQ);
             const batch = writeBatch(db);
             empSnap.forEach(d => {
@@ -731,9 +718,9 @@ const AdminStaffManagementPage: React.FC<AdminStaffManagementPageProps> = ({
           }
         }
 
-        if (deleteLinks.submissions.length > 0) {
+        if (deleteLinks.submissionCount > 0) {
           try {
-            const subQ = query(collection(db, 'onboarding_submissions'), where('assignedStaffId', '==', staffToDelete));
+            const subQ = query(collection(db, 'onboarding_submissions'), where('assignedStaffId', '==', staffToDelete), limit(450));
             const subSnap = await getDocs(subQ);
             const batch = writeBatch(db);
             subSnap.forEach(d => {
@@ -794,7 +781,7 @@ const AdminStaffManagementPage: React.FC<AdminStaffManagementPageProps> = ({
       setIsLoading(false);
       setIsConfirmModalOpen(false);
       setStaffToDelete(null);
-      setDeleteLinks({ sites: [], employees: [], submissions: [] });
+      setDeleteLinks({ sites: [], employeeCount: 0, submissionCount: 0 });
     }
   };
 
@@ -1689,24 +1676,24 @@ const AdminStaffManagementPage: React.FC<AdminStaffManagementPageProps> = ({
                   {/* Employees */}
                   <div className="flex items-center justify-between px-4 py-2.5">
                     <span className="text-sm text-gray-700">Assigned Employees</span>
-                    {deleteLinks.employees.length === 0 ? (
+                    {deleteLinks.employeeCount === 0 ? (
                       <span className="flex items-center text-green-600 text-xs font-medium"><CheckCircle size={13} className="mr-1" />None</span>
                     ) : (
                       <span className="flex items-center text-amber-600 text-xs font-medium">
                         <AlertTriangle size={13} className="mr-1" />
-                        {deleteLinks.employees.length} employee(s)
+                        {deleteLinks.employeeCount} employee(s)
                       </span>
                     )}
                   </div>
                   {/* Submissions */}
                   <div className="flex items-center justify-between px-4 py-2.5">
                     <span className="text-sm text-gray-700">Onboarding Submissions</span>
-                    {deleteLinks.submissions.length === 0 ? (
+                    {deleteLinks.submissionCount === 0 ? (
                       <span className="flex items-center text-green-600 text-xs font-medium"><CheckCircle size={13} className="mr-1" />None</span>
                     ) : (
                       <span className="flex items-center text-amber-600 text-xs font-medium">
                         <AlertTriangle size={13} className="mr-1" />
-                        {deleteLinks.submissions.length} submission(s)
+                        {deleteLinks.submissionCount} submission(s)
                       </span>
                     )}
                   </div>

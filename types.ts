@@ -348,6 +348,8 @@ export interface PortalConfig {
   enableAccountUpdates: boolean;
   enableResignations: boolean;
   enableDisciplinary: boolean;
+  enableAttendance?: boolean;
+  enableSafetyQuiz?: boolean;
   clientIdDefinitions?: ClientIdDefinition[]; // New: Global library of IDs
   bgvConfig?: {
     extractedFieldIds: string[]; // Form field IDs chosen by SuperAdmin to extract for BGV dossiers

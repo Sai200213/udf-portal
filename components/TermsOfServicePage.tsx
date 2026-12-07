@@ -1,14 +1,25 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { FileText, ArrowLeft } from 'lucide-react';
 import SEOHead from '../src/components/common/SEOHead';
 import PublicHeader from './common/PublicHeader';
+import { getWebsiteConfig } from '../src/services/websiteService';
 
 const TermsOfServicePage: React.FC = () => {
     const navigate = useNavigate();
+    const [effectiveDate, setEffectiveDate] = useState('June 29, 2026');
 
     useEffect(() => {
         window.scrollTo(0, 0);
+        let cancelled = false;
+        getWebsiteConfig()
+            .then(cfg => {
+                if (!cancelled && cfg?.legalEffectiveDate?.trim()) {
+                    setEffectiveDate(cfg.legalEffectiveDate.trim());
+                }
+            })
+            .catch(() => {});
+        return () => { cancelled = true; };
     }, []);
 
     return (
@@ -27,7 +38,7 @@ const TermsOfServicePage: React.FC = () => {
                 <div className="relative max-w-4xl mx-auto px-4">
                     <FileText className="h-12 w-12 text-blue-400 mx-auto mb-4" />
                     <h1 className="text-3xl md:text-4xl font-extrabold mb-2">Terms of Service</h1>
-                    <p className="text-slate-300 text-sm">Effective Date: June 29, 2026</p>
+                    <p className="text-slate-300 text-sm">Effective Date: {effectiveDate}</p>
                 </div>
             </div>
 

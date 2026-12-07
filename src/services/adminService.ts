@@ -5,6 +5,12 @@ import { Role, Site, WorkflowConfig, PortalConfig } from '../../types';
 import { logSystemAction } from './auditService';
 import { defaultFormSections } from '../constants/defaults';
 import { saveAllSites } from './siteService';
+import {
+    dedupConfigFetch,
+    invalidateConfigCache,
+    setCachedConfig,
+    subscribeCachedConfig
+} from './configCache';
 
 export const SETTINGS_COLLECTION = 'settings';
 const ROLES_DOC_ID = 'roles';
@@ -34,76 +40,90 @@ function convertToRole(doc: any): Role {
 
 // ... (existing constants)
 
+const normalizeFormSections = (rawSections: any[]): any[] => {
+    let sections = Array.isArray(rawSections) && rawSections.length > 0 ? rawSections : defaultFormSections;
+    // Ensure Job Details has Unit or Facility before Post of Apply without order collisions (UDF-AUD-65)
+    sections = sections.map((s: any) => {
+        if ((s.name === 'Job Details' || s.id === 'eb4bf8a6-a8bd-4563-817d-792716e6474c') && Array.isArray(s.fields)) {
+            const unitField = s.fields.find((f: any) => f.id === '52ae217b-2602-4337-a1cd-a1f9bd36a4b0' || f.label === 'Unit or Facility');
+            const postField = s.fields.find((f: any) => f.id === 'db307195-cf54-4a6e-9056-f3974b050c4d' || f.label === 'Post of Apply' || f.label === 'Designation');
+            if (unitField && postField) {
+                const otherFields = s.fields.filter((f: any) => f !== unitField && f !== postField);
+                const orderedFields = [unitField, postField, ...otherFields].map((f: any, idx: number) => ({
+                    ...f,
+                    order: idx + 1
+                }));
+                return { ...s, fields: orderedFields };
+            }
+        }
+        return s;
+    });
+    return sections;
+};
+
+export const getFormSectionsOnce = async (): Promise<any[]> => {
+    return dedupConfigFetch<any[]>('form_sections', async () => {
+        const snap = await getDoc(doc(db, SETTINGS_COLLECTION, FORM_SECTIONS_DOC_ID));
+        if (snap.exists()) {
+            return normalizeFormSections(snap.data().sections || []);
+        }
+        return defaultFormSections;
+    });
+};
+
 // --- Form Sections (Form Builder) ---
 export const subscribeToFormSections = (callback: (sections: any[]) => void) => {
-    return onSnapshot(doc(db, SETTINGS_COLLECTION, FORM_SECTIONS_DOC_ID), (snap) => {
-        if (snap.exists()) {
-            let sections = snap.data().sections || [];
-            if (!Array.isArray(sections) || sections.length === 0) {
-                sections = defaultFormSections;
+    return subscribeCachedConfig<any[]>(
+        'form_sections',
+        callback,
+        async () => {
+            const snap = await getDoc(doc(db, SETTINGS_COLLECTION, FORM_SECTIONS_DOC_ID));
+            if (snap.exists()) {
+                return normalizeFormSections(snap.data().sections || []);
             }
-            // Ensure Job Details has Unit or Facility before Post of Apply without order collisions (UDF-AUD-65)
-            sections = sections.map((s: any) => {
-                if ((s.name === 'Job Details' || s.id === 'eb4bf8a6-a8bd-4563-817d-792716e6474c') && Array.isArray(s.fields)) {
-                    const unitField = s.fields.find((f: any) => f.id === '52ae217b-2602-4337-a1cd-a1f9bd36a4b0' || f.label === 'Unit or Facility');
-                    const postField = s.fields.find((f: any) => f.id === 'db307195-cf54-4a6e-9056-f3974b050c4d' || f.label === 'Post of Apply' || f.label === 'Designation');
-                    if (unitField && postField) {
-                        const otherFields = s.fields.filter((f: any) => f !== unitField && f !== postField);
-                        const orderedFields = [unitField, postField, ...otherFields].map((f: any, idx: number) => ({
-                            ...f,
-                            order: idx + 1
-                        }));
-                        return { ...s, fields: orderedFields };
-                    }
-                }
-                return s;
-            });
-            callback(sections);
-        } else {
-            // When snap does not exist (e.g. offline mode, cold start in fresh incognito),
-            // NEVER wipe out the form with an empty array! Fall back to defaultFormSections.
-            callback(defaultFormSections);
-        }
-    }, (error) => {
-        console.error("Error subscribing to form sections, falling back to defaults:", error);
-        callback(defaultFormSections);
-    });
+            return defaultFormSections;
+        },
+        defaultFormSections
+    );
 };
 
 export const updateFormSections = async (sections: any[]) => {
     log.log("Saving form sections to Firestore:", sections);
     await setDoc(doc(db, SETTINGS_COLLECTION, FORM_SECTIONS_DOC_ID), { sections });
+    setCachedConfig('form_sections', normalizeFormSections(sections));
     await logSystemAction('UPDATE', 'SYSTEM', `Updated onboarding form builder layout (${sections.length} sections)`);
 };
 
 // --- Editable Fields (Account Updates Config) ---
 export const subscribeToEditableFields = (callback: (ids: string[]) => void) => {
-    return onSnapshot(doc(db, SETTINGS_COLLECTION, EDITABLE_FIELDS_DOC_ID), (snap) => {
-        if (snap.exists()) {
-            callback(snap.data().ids || []);
-        } else {
-            callback([]);
-        }
-    }, (error) => {
-        console.error("Error subscribing to editable fields:", error);
-    });
+    return subscribeCachedConfig<string[]>(
+        'editable_fields',
+        callback,
+        async () => {
+            const snap = await getDoc(doc(db, SETTINGS_COLLECTION, EDITABLE_FIELDS_DOC_ID));
+            return snap.exists() ? (snap.data().ids || []) : [];
+        },
+        []
+    );
 };
 
 export const updateEditableFields = async (ids: string[]) => {
     await setDoc(doc(db, SETTINGS_COLLECTION, EDITABLE_FIELDS_DOC_ID), { ids });
+    setCachedConfig('editable_fields', ids);
     await logSystemAction('UPDATE', 'SYSTEM', `Updated employee editable self-service fields (${ids.length} fields)`);
 };
 
-// ... (start of existing Roles)
 // --- Roles ---
 
 export const subscribeToRoles = (callback: (roles: Role[]) => void) => {
-    return onSnapshot(collection(db, ROLES_COLLECTION), (snap) => {
-        const roles = snap.docs.map(doc => convertToRole(doc));
-        callback(roles);
-    }, (error) => {
-        console.error("Error subscribing to roles:", error);
-    });
+    return subscribeCachedConfig<Role[]>(
+        'roles',
+        callback,
+        async () => {
+            const snap = await getDocs(collection(db, ROLES_COLLECTION));
+            return snap.docs.map(d => convertToRole(d));
+        }
+    );
 };
 
 export const updateRoles = async (roles: Role[]) => {
@@ -134,20 +154,21 @@ export const updateRoles = async (roles: Role[]) => {
 
     // Optional: Still update the legacy document for one version as backup
     await setDoc(doc(db, SETTINGS_COLLECTION, ROLES_DOC_ID), { roles });
+    setCachedConfig('roles', roles);
     await logSystemAction('UPDATE', 'ROLES', `Synced roles list (${roles.length} roles total)`);
 };
 
 // --- Sites ---
 export const subscribeToSites = (callback: (sites: Site[]) => void) => {
-    return onSnapshot(doc(db, SETTINGS_COLLECTION, SITES_DOC_ID), (snap) => {
-        if (snap.exists()) {
-            callback(snap.data().sites || []);
-        } else {
-            callback([]);
-        }
-    }, (error) => {
-        console.error("Error subscribing to sites:", error);
-    });
+    return subscribeCachedConfig<Site[]>(
+        'sites',
+        callback,
+        async () => {
+            const snap = await getDoc(doc(db, SETTINGS_COLLECTION, SITES_DOC_ID));
+            return snap.exists() ? (snap.data().sites || []) : [];
+        },
+        []
+    );
 };
 
 export const updateSites = async (sites: Site[]) => {
@@ -157,69 +178,75 @@ export const updateSites = async (sites: Site[]) => {
 
 // --- Workflow Configs ---
 export const subscribeToWorkflows = (callback: (configs: WorkflowConfig[]) => void) => {
-    return onSnapshot(doc(db, SETTINGS_COLLECTION, WORKFLOWS_DOC_ID), (snap) => {
-        if (snap.exists()) {
-            callback(snap.data().configs || []);
-        } else {
-            callback([]);
-        }
-    }, (error) => {
-        console.error("Error subscribing to workflows:", error);
-    });
+    return subscribeCachedConfig<WorkflowConfig[]>(
+        'workflows',
+        callback,
+        async () => {
+            const snap = await getDoc(doc(db, SETTINGS_COLLECTION, WORKFLOWS_DOC_ID));
+            return snap.exists() ? (snap.data().configs || []) : [];
+        },
+        []
+    );
 };
 
 export const updateWorkflows = async (configs: WorkflowConfig[]) => {
     await setDoc(doc(db, SETTINGS_COLLECTION, WORKFLOWS_DOC_ID), { configs });
+    setCachedConfig('workflows', configs);
     await logSystemAction('UPDATE', 'SYSTEM', `Updated approval workflow configurations (${configs.length} workflows)`);
 };
 
 // --- Portal Config ---
 export const subscribeToPortalConfig = (callback: (config: PortalConfig | null) => void) => {
-    return onSnapshot(doc(db, SETTINGS_COLLECTION, PORTAL_CONFIG_DOC_ID), (snap) => {
-        if (snap.exists()) {
-            callback(snap.data() as PortalConfig);
-        } else {
-            callback(null);
-        }
-    }, (error) => {
-        console.error("Error subscribing to portal config:", error);
-    });
+    return subscribeCachedConfig<PortalConfig | null>(
+        'portal_config',
+        callback,
+        async () => {
+            const snap = await getDoc(doc(db, SETTINGS_COLLECTION, PORTAL_CONFIG_DOC_ID));
+            return snap.exists() ? (snap.data() as PortalConfig) : null;
+        },
+        null
+    );
 };
 
 export const updatePortalConfig = async (config: PortalConfig) => {
     await setDoc(doc(db, SETTINGS_COLLECTION, PORTAL_CONFIG_DOC_ID), config);
+    setCachedConfig('portal_config', config);
     await logSystemAction('UPDATE', 'SETTINGS', `Updated global portal settings and resource limits`);
 };
 
 // --- Leave Policy ---
 export const subscribeToLeavePolicy = (callback: (policy: any | null) => void) => {
-    return onSnapshot(doc(db, SETTINGS_COLLECTION, LEAVE_POLICY_DOC_ID), (snap) => {
-        if (snap.exists()) {
-            callback(snap.data());
-        } else {
-            callback(null);
-        }
-    }, (error) => {
-        console.error("Error subscribing to leave policy:", error);
-    });
+    return subscribeCachedConfig<any | null>(
+        'leave_policy',
+        callback,
+        async () => {
+            const snap = await getDoc(doc(db, SETTINGS_COLLECTION, LEAVE_POLICY_DOC_ID));
+            return snap.exists() ? snap.data() : null;
+        },
+        null
+    );
 };
 
 export const updateLeavePolicy = async (policy: any) => {
     await setDoc(doc(db, SETTINGS_COLLECTION, LEAVE_POLICY_DOC_ID), policy);
+    setCachedConfig('leave_policy', policy);
     await logSystemAction('UPDATE', 'LEAVES', `Updated organization leave policy`);
 };
 
 // --- Staff Users (Collection-based) ---
 export const subscribeToStaffUsers = (callback: (users: any[]) => void) => {
-    return onSnapshot(collection(db, STAFF_COLLECTION_ID), (snap) => {
-        const users = snap.docs.map(doc => ({
-            ...doc.data(),
-            id: doc.id
-        }));
-        callback(users);
-    }, (error) => {
-        console.error("Error subscribing to staff users:", error);
-    });
+    return subscribeCachedConfig<any[]>(
+        'staff_accounts',
+        callback,
+        async () => {
+            const snap = await getDocs(collection(db, STAFF_COLLECTION_ID));
+            return snap.docs.map(d => ({
+                ...d.data(),
+                id: d.id
+            }));
+        },
+        []
+    );
 };
 
 /** Recursively strips `undefined` properties before writing to Firestore. */
@@ -252,6 +279,7 @@ export const updateStaffUsers = async (users: any[]) => {
         });
         await batch.commit();
     }
+    invalidateConfigCache('staff_accounts');
 };
 
 // --- Initial Data Seeding ---
@@ -313,27 +341,28 @@ const LEGACY_IMPORTS_COLLECTION = 'legacy_employee_imports';
 
 import { LegacyClaimConfig, LegacyImportedEmployee } from '../../types';
 
-/** Subscribe to Legacy Claim Config */
+/** Subscribe to Legacy Claim Config (one-time cached fetch + local event sync) */
 export const subscribeToLegacyClaimConfig = (callback: (config: LegacyClaimConfig | null) => void) => {
-    return onSnapshot(doc(db, SETTINGS_COLLECTION, LEGACY_CONFIG_DOC_ID), (snap) => {
-        if (snap.exists()) {
-            callback(snap.data() as LegacyClaimConfig);
-        } else {
-            callback(null);
-        }
-    }, (error) => {
-        console.error("Error subscribing to legacy claim config:", error);
-    });
+    return subscribeCachedConfig<LegacyClaimConfig | null>(
+        'legacy_claim_config',
+        callback,
+        async () => {
+            const snap = await getDoc(doc(db, SETTINGS_COLLECTION, LEGACY_CONFIG_DOC_ID));
+            return snap.exists() ? (snap.data() as LegacyClaimConfig) : null;
+        },
+        null
+    );
 };
 
 /** Update Legacy Claim Config */
 export const updateLegacyClaimConfig = async (config: LegacyClaimConfig) => {
     await setDoc(doc(db, SETTINGS_COLLECTION, LEGACY_CONFIG_DOC_ID), config);
+    setCachedConfig('legacy_claim_config', config);
 };
 
-/** Subscribe to Legacy Imported Employees (unclaimed only by default) */
-export const subscribeToLegacyImports = (callback: (imports: LegacyImportedEmployee[]) => void) => {
-    const q = query(collection(db, LEGACY_IMPORTS_COLLECTION), orderBy('importedAt', 'desc'));
+/** Subscribe to Legacy Imported Employees (capped to prevent unbounded reads — COST-06) */
+export const subscribeToLegacyImports = (callback: (imports: LegacyImportedEmployee[]) => void, maxImports: number = 150) => {
+    const q = query(collection(db, LEGACY_IMPORTS_COLLECTION), orderBy('importedAt', 'desc'), limit(maxImports));
     return onSnapshot(q, (snap) => {
         const imports = snap.docs.map(d => ({
             ...d.data(),

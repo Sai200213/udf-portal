@@ -4,11 +4,13 @@ import { getBlogPosts, createBlogPost, updateBlogPost, deleteBlogPost, BlogPost 
 import { uploadFile } from '../src/services/storageService';
 import { Edit, Trash, Plus, Globe, Settings, PlusCircle, Save, BookOpen, MapPin, Shield, CheckCircle, Info, ClipboardCheck, HelpCircle, Trophy, UserCheck, MessageSquare, Gift, ShoppingBag, Sparkles, Activity, Database, UploadCloud, Sliders, Lock, Unlock, RefreshCw } from 'lucide-react';
 import { db } from '../src/firebase/config';
-import { collection, getDocs, getDoc, doc, query, orderBy, where, updateDoc, setDoc, deleteDoc, addDoc, onSnapshot, limit } from 'firebase/firestore';
+import { collection, getDocs, getDoc, doc, query, orderBy, where, updateDoc, setDoc, deleteDoc, addDoc, limit } from 'firebase/firestore';
 import { sanitizeHtml } from '../src/utils/sanitizeHtml';
 import { Permission } from '../types';
 import { useAuth } from '../src/context/AuthContext';
 import { logSystemAction } from '../src/services/auditService';
+import { subscribeToPortalConfig } from '../src/services/adminService';
+import { setCachedConfig } from '../src/services/configCache';
 
 const getFormattedImageUrl = (url?: string) => {
     if (!url) return '';
@@ -62,6 +64,9 @@ const AdminWebsiteManager: React.FC<{ isSuperAdmin: boolean; userRole?: any; all
             await setDoc(doc(db, 'settings', 'portal_config'), {
                 [field]: value
             }, { merge: true });
+            const nextCfg = { ...(portalConfig || {}), [field]: value };
+            setPortalConfig(nextCfg);
+            setCachedConfig('portal_config', nextCfg as any);
             await logSystemAction('UPDATE', 'SETTINGS', `Updated portal configuration safeguard "${field}"`).catch(() => {});
             setMessage('Safeguard configuration updated.');
             setTimeout(() => setMessage(''), 3000);
@@ -73,9 +78,9 @@ const AdminWebsiteManager: React.FC<{ isSuperAdmin: boolean; userRole?: any; all
 
     useEffect(() => {
         if (activeTab === 'usage_billing') {
-            const unsub = onSnapshot(doc(db, 'settings', 'portal_config'), (snap) => {
-                if (snap.exists()) {
-                    setPortalConfig(snap.data());
+            const unsub = subscribeToPortalConfig((cfg) => {
+                if (cfg) {
+                    setPortalConfig(cfg);
                 }
             });
             fetchMetrics();
@@ -859,6 +864,16 @@ const AdminWebsiteManager: React.FC<{ isSuperAdmin: boolean; userRole?: any; all
                                     className="w-full px-3 py-2 text-xs border rounded-xl bg-slate-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 text-slate-800"
                                 />
                             </div>
+                        </div>
+                        <div>
+                            <label className="block text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-1">Legal Policies Effective Date (Privacy & Terms)</label>
+                            <input
+                                type="text"
+                                value={webConfig.legalEffectiveDate || ''}
+                                placeholder="June 29, 2026"
+                                onChange={(e) => updateConfigField('legalEffectiveDate', e.target.value)}
+                                className="w-full px-3 py-2 text-xs border rounded-xl bg-slate-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 text-slate-800"
+                            />
                         </div>
                     </div>
 

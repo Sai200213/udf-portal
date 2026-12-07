@@ -119,8 +119,9 @@ service cloud.firestore {
     }
 
     function isOwnerOfPortalId(portalId) {
-      return portalId != null && (
+      return isAuthenticated() && portalId is string && portalId != '' && (
         portalId == request.auth.uid ||
+        (request.auth.token.get('portalId', '') != '' && portalId == request.auth.token.portalId) ||
         (request.auth.token.get('employeeId', '') != '' && portalId == request.auth.token.employeeId) ||
         (
           exists(/databases/$(database)/documents/employees/$(portalId)) && (
@@ -171,7 +172,13 @@ service cloud.firestore {
       allow read: if docId in ['public_website', 'public_stats', 'sites', 'form_sections', 'portal_config', 'legacy_claim_config'] || isAuthenticated();
       allow write: if (isPortalWritable() || isSuperAdmin()) && (
         isSuperAdmin() || hasPermission('MANAGE_SYSTEM') ||
-        (docId == 'sites' && (hasPermission('SITES_MANAGE') || hasPermission('MANAGE_SITES'))) ||
+        (docId == 'sites' && (
+          hasPermission('SITES_MANAGE') ||
+          hasPermission('MANAGE_SITES') ||
+          (hasPermission('SITES_EDIT_INFO') &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['sites']) &&
+            request.resource.data.sites.size() == resource.data.sites.size())
+        )) ||
         (docId == 'workflows' && hasPermission('MANAGE_WORKFLOWS')) ||
         (docId == 'form_sections' && (hasPermission('MANAGE_FORMS') || hasPermission('MANAGE_FORM_SECTIONS'))) ||
         (docId == 'portal_config' && (hasPermission('MANAGE_SYSTEM') || hasPermission('MANAGE_WORKFLOWS') || hasPermission('BGV_CONFIGURE_FIELDS'))) ||
@@ -201,14 +208,15 @@ service cloud.firestore {
     // ─── Staff Accounts ─────────────────────────────────────────────────────
     match /staff_accounts/{userId} {
       allow get, list: if isAuthenticated() && (request.auth.uid == userId || isAdmin() || (request.auth.token.get('email_verified', false) == true && request.auth.token.get('email', '') != '' && request.auth.token.email == resource.data.get('email', '')));
-      allow update: if (isPortalWritable() || isSuperAdmin()) && (isSuperAdmin() || hasPermission('MANAGE_STAFF') || (isAuthenticated() && (request.auth.uid == userId || (request.auth.token.get('email_verified', false) == true && request.auth.token.get('email', '') != '' && request.auth.token.email == resource.data.get('email', ''))) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['profilePhotoURL', 'updatedAt', 'lastUpdated'])));
-      allow create, delete: if (isPortalWritable() || isSuperAdmin()) && (isSuperAdmin() || hasPermission('MANAGE_STAFF'));
+      // Staff creation, edits, overrides, status changes, and deletion are enforced server-side via Cloud Functions (UDF-AUD-490)
+      allow update: if (isPortalWritable() || isSuperAdmin()) && (isSuperAdmin() || (isAuthenticated() && (request.auth.uid == userId || (request.auth.token.get('email_verified', false) == true && request.auth.token.get('email', '') != '' && request.auth.token.email == resource.data.get('email', ''))) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['profilePhotoURL', 'updatedAt', 'lastUpdated'])));
+      allow create, delete: if isSuperAdmin();
     }
 
     match /staff/{userId} {
       allow get, list: if isAuthenticated() && (request.auth.uid == userId || isAdmin() || (request.auth.token.get('email_verified', false) == true && request.auth.token.get('email', '') != '' && request.auth.token.email == resource.data.get('email', '')));
-      allow update: if (isPortalWritable() || isSuperAdmin()) && (isSuperAdmin() || hasPermission('MANAGE_STAFF') || (isAuthenticated() && (request.auth.uid == userId || (request.auth.token.get('email_verified', false) == true && request.auth.token.get('email', '') != '' && request.auth.token.email == resource.data.get('email', ''))) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['profilePhotoURL', 'updatedAt', 'lastUpdated'])));
-      allow create, delete: if (isPortalWritable() || isSuperAdmin()) && (isSuperAdmin() || hasPermission('MANAGE_STAFF'));
+      allow update: if (isPortalWritable() || isSuperAdmin()) && (isSuperAdmin() || (isAuthenticated() && (request.auth.uid == userId || (request.auth.token.get('email_verified', false) == true && request.auth.token.get('email', '') != '' && request.auth.token.email == resource.data.get('email', ''))) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['profilePhotoURL', 'updatedAt', 'lastUpdated'])));
+      allow create, delete: if isSuperAdmin();
     }
 
     // ─── Employee Records ────────────────────────────────────────────────────
@@ -359,7 +367,8 @@ service cloud.firestore {
         (resource.data.employeeId == request.auth.uid || resource.data.get('uid', '') == request.auth.uid || isOwnerOfPortalId(resource.data.employeeId)) &&
         !request.resource.data.diff(resource.data).affectedKeys().hasAny(['status', 'currentLevel', 'approvedBy', 'rejectedBy', 'approvalHistory', 'adminComments'])
       ));
-      allow delete: if (isPortalWritable() || isSuperAdmin()) && (hasPermission('LEAVES_DELETE') || hasPermission('LEAVES_APPROVE') || isSuperAdmin()) && canStaffViewSite(resource.data.get('siteId', ''));
+      // Permanent deletion & atomic leave balance refund enforced via deleteWorkflowRequestServer (UDF-AUD-491)
+      allow delete: if false;
     }
 
     // ─── Account Update Requests ─────────────────────────────────────────────
@@ -389,7 +398,8 @@ service cloud.firestore {
         (resource.data.employeeId == request.auth.uid || resource.data.get('uid', '') == request.auth.uid || isOwnerOfPortalId(resource.data.employeeId)) &&
         !request.resource.data.diff(resource.data).affectedKeys().hasAny(['status', 'currentLevel', 'approvedBy', 'rejectedBy', 'approvalHistory', 'adminComments'])
       ));
-      allow delete: if (isPortalWritable() || isSuperAdmin()) && (hasPermission('ACCOUNT_UPDATES_DELETE') || hasPermission('ACCOUNT_UPDATES_APPROVE') || isSuperAdmin()) && canStaffViewSite(resource.data.get('siteId', ''));
+      // Permanent deletion & audit logging enforced via deleteWorkflowRequestServer (UDF-AUD-491)
+      allow delete: if false;
     }
 
     // ─── Resignations ────────────────────────────────────────────────────────
@@ -419,7 +429,8 @@ service cloud.firestore {
         (resource.data.employeeId == request.auth.uid || resource.data.get('uid', '') == request.auth.uid || isOwnerOfPortalId(resource.data.employeeId)) &&
         !request.resource.data.diff(resource.data).affectedKeys().hasAny(['status', 'currentLevel', 'approvedBy', 'rejectedBy', 'approvalHistory', 'adminComments', 'isProcessed'])
       ));
-      allow delete: if (isPortalWritable() || isSuperAdmin()) && (hasPermission('RESIGNATIONS_DELETE') || hasPermission('RESIGNATIONS_APPROVE') || isSuperAdmin()) && canStaffViewSite(resource.data.get('siteId', ''));
+      // Permanent deletion & audit logging enforced via deleteWorkflowRequestServer (UDF-AUD-491)
+      allow delete: if false;
     }
 
     // ─── Disciplinary Actions ────────────────────────────────────────────────
@@ -431,12 +442,8 @@ service cloud.firestore {
                        isOwnerOfPortalId(resource.data.employeeId) ||
                        (resource.data.get('portalId', '') != '' && isOwnerOfPortalId(resource.data.portalId))
                      ));
-      allow create: if (isPortalWritable() || isSuperAdmin()) && (hasPermission('DISCIPLINE_MANAGE') || hasPermission('DISCIPLINE_CREATE') || hasPermission('DISCIPLINE_ISSUE') || isSuperAdmin()) && canStaffViewSite(request.resource.data.get('siteId', ''));
-      allow update: if (isPortalWritable() || isSuperAdmin()) && (hasPermission('DISCIPLINE_MANAGE') || hasPermission('DISCIPLINE_CREATE') || hasPermission('DISCIPLINE_ISSUE') || isSuperAdmin()) &&
-        canStaffViewSite(resource.data.get('siteId', '')) &&
-        canStaffViewSite(request.resource.data.get('siteId', ''));
-      allow delete: if (isPortalWritable() || isSuperAdmin()) && (hasPermission('DISCIPLINE_MANAGE') || hasPermission('DISCIPLINE_DELETE') || isSuperAdmin()) &&
-        canStaffViewSite(resource.data.get('siteId', ''));
+      // Disciplinary mutations & audit trails are enforced via createDisciplinaryActionServer / deleteDisciplinaryActionServer (UDF-AUD-491)
+      allow create, update, delete: if false;
     }
 
     // ─── Legacy Employee Imports ─────────────────────────────────────────────

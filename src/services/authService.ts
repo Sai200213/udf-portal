@@ -18,6 +18,8 @@ import { httpsCallable } from 'firebase/functions';
 import { User, UserType } from '../../types';
 import { clearFileSession } from '../utils/fileSessionStore';
 import { resolveEffectivePortalType } from '../utils/portalUtils';
+import { clearSignedUrlCache } from './storageService';
+import { clearPrivateConfigCaches } from './configCache';
 
 /**
  * Stamps admin role, permissions, and sitesManaged into the user's JWT token.
@@ -471,6 +473,10 @@ export const logoutUser = async () => {
             }
         }
         keysToRemove.forEach(k => localStorage.removeItem(k));
+    } catch {}
+    try {
+        clearSignedUrlCache();
+        clearPrivateConfigCaches();
     } catch {}
     try {
         sessionStorage.clear();

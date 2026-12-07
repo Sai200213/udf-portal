@@ -14,6 +14,7 @@ import DocumentUploadWizard from './employee/DocumentUploadWizard';
 import SecuritySettingsModal from './employee/SecuritySettingsModal';
 import { isNativeApp } from '../src/utils/capacitor-utils';
 import { APP_VERSION, APP_BUILD_DATE } from '../src/constants/version';
+import { useData } from '../src/contexts/DataContext';
 
 interface EmployeeDashboardPageProps {
   currentEmployeeView: AppView;
@@ -178,6 +179,27 @@ const EmployeeDashboardPage: React.FC<EmployeeDashboardPageProps> = (props) => {
     return currentEmployeeView;
   }, [currentEmployeeView, employeeData]);
 
+  // COST-03: Lazy-load personal request streams only when employee opens that specific tab
+  const { ensureModuleSubscribed } = useData();
+  useEffect(() => {
+    switch (activeView) {
+      case AppView.EMPLOYEE_LEAVE_REQUESTS:
+        ensureModuleSubscribed('LEAVES');
+        break;
+      case AppView.EMPLOYEE_ACCOUNT_UPDATES:
+        ensureModuleSubscribed('ACCOUNT_UPDATES');
+        break;
+      case AppView.EMPLOYEE_RESIGNATION:
+        ensureModuleSubscribed('RESIGNATIONS');
+        break;
+      case AppView.EMPLOYEE_DISCIPLINARY:
+        ensureModuleSubscribed('DISCIPLINE');
+        break;
+      default:
+        break;
+    }
+  }, [activeView, ensureModuleSubscribed]);
+
   const getPageTitle = () => {
     const activeNavItem = navItems.find(item => item.view === activeView);
     return activeNavItem ? activeNavItem.label : 'Employee Dashboard';
@@ -250,7 +272,7 @@ const EmployeeDashboardPage: React.FC<EmployeeDashboardPageProps> = (props) => {
         break;
       case AppView.EMPLOYEE_DASHBOARD:
       default:
-        content = <EmployeeEngagementHub authUser={authUser} employeeData={employeeData} />;
+        content = <EmployeeEngagementHub authUser={authUser} employeeData={employeeData} portalConfig={portalConfig} />;
         break;
     }
 

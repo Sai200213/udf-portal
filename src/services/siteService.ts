@@ -4,6 +4,7 @@ import { db } from '../firebase/config';
 import { doc, getDoc, setDoc, runTransaction } from 'firebase/firestore';
 import { Site } from '../../types';
 import { logSystemAction } from './auditService';
+import { dedupConfigFetch, setCachedConfig } from './configCache';
 
 const SETTINGS_COLLECTION = 'settings';
 const SITES_DOC_ID = 'sites';
@@ -34,6 +35,7 @@ export const updateSiteDetails = async (
 
     try {
         let updatedSiteName = siteId;
+        let resultingSites: Site[] | null = null;
         await runTransaction(db, async (tx) => {
             const snap = await tx.get(sitesRef);
             if (!snap.exists()) throw new Error("Sites configuration not found");
@@ -47,9 +49,14 @@ export const updateSiteDetails = async (
             updatedSiteName = updatedSite.name || siteId;
             const newSites = [...currentSites];
             newSites[siteIndex] = updatedSite;
+            const cleanedNewSites = stripUndefined(newSites);
+            resultingSites = cleanedNewSites;
 
-            tx.set(sitesRef, { sites: stripUndefined(newSites) }, { merge: true });
+            tx.set(sitesRef, { sites: cleanedNewSites }, { merge: true });
         });
+        if (resultingSites) {
+            setCachedConfig('sites', resultingSites);
+        }
         log.log(`Updated site details for ${siteId}`);
         await logSystemAction('UPDATE', 'SITES', `Updated site details for "${updatedSiteName}" (${siteId})`);
 
@@ -66,20 +73,20 @@ export const saveAllSites = async (sites: Site[]): Promise<void> => {
         await tx.get(sitesRef);
         tx.set(sitesRef, { sites: cleanedSites }, { merge: true });
     });
+    setCachedConfig('sites', cleanedSites);
     await logSystemAction('UPDATE', 'SITES', `Updated sites portfolio configuration (${sites.length} sites total)`);
 };
 
 export const getSiteById = async (siteId: string): Promise<Site | undefined> => {
-    const sitesRef = doc(db, SETTINGS_COLLECTION, SITES_DOC_ID);
-    const snap = await getDoc(sitesRef);
-    if (!snap.exists()) return undefined;
-    const sites = snap.data().sites as Site[];
+    const sites = await getSites();
     return sites.find(s => s.id === siteId);
 }
 
 export const getSites = async (): Promise<Site[]> => {
-    const sitesRef = doc(db, SETTINGS_COLLECTION, SITES_DOC_ID);
-    const snap = await getDoc(sitesRef);
-    if (!snap.exists()) return [];
-    return snap.data().sites as Site[];
+    return dedupConfigFetch<Site[]>('sites', async () => {
+        const sitesRef = doc(db, SETTINGS_COLLECTION, SITES_DOC_ID);
+        const snap = await getDoc(sitesRef);
+        if (!snap.exists()) return [];
+        return (snap.data().sites as Site[]) || [];
+    });
 };

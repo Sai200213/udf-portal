@@ -1,5 +1,5 @@
 import React, { useEffect, useState, useMemo } from 'react';
-import { User, SubmittedFormData } from '../../types';
+import { User, SubmittedFormData, PortalConfig } from '../../types';
 import { Flame, HelpCircle, Clock, MessageSquareCode, ClipboardCheck, AlertCircle, Sparkles, Smile, ShieldAlert } from 'lucide-react';
 import { getUserStreak, updateOrCreateStreak, submitComplaint, UserStreak, getLocalDateString } from '../../src/services/engagementService';
 import { db, functions } from '../../src/firebase/config';
@@ -10,11 +10,14 @@ import AttendanceCalendar from './AttendanceCalendar';
 interface EmployeeEngagementHubProps {
     authUser: User | null;
     employeeData: SubmittedFormData | null;
+    portalConfig?: PortalConfig;
 }
 
-const EmployeeEngagementHub: React.FC<EmployeeEngagementHubProps> = ({ authUser, employeeData }) => {
+const EmployeeEngagementHub: React.FC<EmployeeEngagementHubProps> = ({ authUser, employeeData, portalConfig }) => {
     const userId = authUser?.portalId || authUser?.id || '';
     const userName = authUser?.name || employeeData?.applicantName || 'Employee';
+    const isAttendanceEnabled = portalConfig?.enableAttendance === true;
+    const isSafetyQuizEnabled = portalConfig?.enableSafetyQuiz === true;
 
     // Streak state
     const [streak, setStreak] = useState<UserStreak | null>(null);
@@ -31,8 +34,10 @@ const EmployeeEngagementHub: React.FC<EmployeeEngagementHubProps> = ({ authUser,
     const [complaintStatus, setComplaintStatus] = useState<'idle' | 'success' | 'error'>('idle');
 
     useEffect(() => {
-        loadQuizzes();
-    }, []);
+        if (isSafetyQuizEnabled) {
+            loadQuizzes();
+        }
+    }, [isSafetyQuizEnabled]);
 
     const loadQuizzes = async () => {
         try {
@@ -172,6 +177,58 @@ const EmployeeEngagementHub: React.FC<EmployeeEngagementHubProps> = ({ authUser,
         }
     };
 
+    const renderComplaintBox = (extraClass = '') => (
+        <div className={`bg-white border border-slate-200 rounded-2xl p-6 shadow-sm ${extraClass}`}>
+            <div className="flex items-center space-x-3 mb-4">
+                <div className="bg-red-50 p-2.5 rounded-xl text-red-500 border border-red-100">
+                    <MessageSquareCode className="h-6 w-6" />
+                </div>
+                <div>
+                    <h3 className="text-sm font-bold text-slate-800">Confidential Complaint Box</h3>
+                    <p className="text-[10px] text-slate-400 font-medium">Direct secure submission channel to HR management.</p>
+                </div>
+            </div>
+
+            <form onSubmit={handleComplaintSubmit} className="space-y-4">
+                <div>
+                    <label className="block text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-1.5">
+                        Grievance Details
+                    </label>
+                    <textarea
+                        required
+                        value={complaintText}
+                        onChange={(e) => setComplaintText(e.target.value)}
+                        rows={4}
+                        placeholder="Provide detailed description of the issue. Submissions are kept strictly confidential for HR investigation..."
+                        className="w-full px-3 py-2 text-xs border rounded-xl bg-slate-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    />
+                </div>
+
+                {complaintStatus === 'success' && (
+                    <div className="bg-emerald-50 border border-emerald-250 text-emerald-800 rounded-xl p-3 text-[10px] font-bold flex items-center space-x-2">
+                        <ClipboardCheck className="h-4 w-4 text-emerald-600" />
+                        <span>Grievance ticket registered. HR Management will audit this.</span>
+                    </div>
+                )}
+
+                {complaintStatus === 'error' && (
+                    <div className="bg-red-50 border border-red-250 text-red-800 rounded-xl p-3 text-[10px] font-bold flex items-center space-x-2">
+                        <AlertCircle className="h-4 w-4" />
+                        <span>Grievance registry failed. Please retry.</span>
+                    </div>
+                )}
+
+                <button
+                    type="submit"
+                    disabled={submittingComplaint || !complaintText.trim()}
+                    className="w-full bg-slate-900 hover:bg-slate-800 text-white font-bold py-2.5 rounded-xl text-xs transition-all disabled:opacity-50 shadow-sm"
+                >
+                    {submittingComplaint ? 'Submitting...' : 'Register Grievance Ticket'}
+                </button>
+            </form>
+        </div>
+    );
+
     return (
         <div className="space-y-6 font-sans">
             {/* Header Greetings Card */}
@@ -184,7 +241,7 @@ const EmployeeEngagementHub: React.FC<EmployeeEngagementHubProps> = ({ authUser,
                         Welcome Back, {userName}! <Smile className="text-yellow-300" />
                     </h2>
                     <p className="text-blue-100 text-xs sm:text-sm leading-relaxed font-semibold">
-                        This is your central Engagement Dashboard. Mark your shift attendance, check salary release countdowns, verify site compliance, or submit confidential feedback.
+                        This is your central Engagement Dashboard. Track your visit streak, check salary release countdowns, or submit confidential feedback directly to HR management.
                     </p>
                 </div>
             </div>
@@ -240,8 +297,8 @@ const EmployeeEngagementHub: React.FC<EmployeeEngagementHubProps> = ({ authUser,
 
                     </div>
 
-                    {/* Quiz Widget */}
-                    {(() => {
+                    {/* Quiz Widget (disabled by default to eliminate per-login safety_quizzes reads) */}
+                    {isSafetyQuizEnabled && (() => {
                         const currentQuiz = activeQuiz || {
                             question: 'When patrolling a site at night, what is the first action to take if a security seal is found broken on a server room door?',
                             optionA: 'Enter immediately to inspect the room alone.',
@@ -330,62 +387,18 @@ const EmployeeEngagementHub: React.FC<EmployeeEngagementHubProps> = ({ authUser,
                         );
                     })()}
 
-                    {/* Complaint Box (Grievance submission) */}
-                    <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-sm">
-                        <div className="flex items-center space-x-3 mb-4">
-                            <div className="bg-red-50 p-2.5 rounded-xl text-red-500 border border-red-100">
-                                <MessageSquareCode className="h-6 w-6" />
-                            </div>
-                            <div>
-                                <h3 className="text-sm font-bold text-slate-800">Confidential Complaint Box</h3>
-                                <p className="text-[10px] text-slate-400 font-medium">Direct secure submission channel to HR management.</p>
-                            </div>
-                        </div>
-
-                        <form onSubmit={handleComplaintSubmit} className="space-y-4">
-                            <div>
-                                <label className="block text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-1.5">
-                                    Grievance Details
-                                </label>
-                                <textarea
-                                    required
-                                    value={complaintText}
-                                    onChange={(e) => setComplaintText(e.target.value)}
-                                    rows={4}
-                                    placeholder="Provide detailed description of the issue. Submissions are kept strictly confidential for HR investigation..."
-                                    className="w-full px-3 py-2 text-xs border rounded-xl bg-slate-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
-                                />
-                            </div>
-
-                            {complaintStatus === 'success' && (
-                                <div className="bg-emerald-50 border border-emerald-250 text-emerald-800 rounded-xl p-3 text-[10px] font-bold flex items-center space-x-2">
-                                    <ClipboardCheck className="h-4 w-4 text-emerald-600" />
-                                    <span>Grievance ticket registered. HR Management will audit this.</span>
-                                </div>
-                            )}
-
-                            {complaintStatus === 'error' && (
-                                <div className="bg-red-50 border border-red-250 text-red-800 rounded-xl p-3 text-[10px] font-bold flex items-center space-x-2">
-                                    <AlertCircle className="h-4 w-4" />
-                                    <span>Grievance registry failed. Please retry.</span>
-                                </div>
-                            )}
-
-                            <button
-                                type="submit"
-                                disabled={submittingComplaint || !complaintText.trim()}
-                                className="w-full bg-slate-900 hover:bg-slate-800 text-white font-bold py-2.5 rounded-xl text-xs transition-all disabled:opacity-50 shadow-sm"
-                            >
-                                {submittingComplaint ? 'Submitting...' : 'Register Grievance Ticket'}
-                            </button>
-                        </form>
-                    </div>
+                    {/* Complaint Box stays on left only when Attendance Calendar occupies right column */}
+                    {isAttendanceEnabled && renderComplaintBox()}
 
                 </div>
 
-                {/* Right Column: Attendance Calendar */}
+                {/* Right Column: Attendance Calendar when enabled, otherwise balanced Complaint Box */}
                 <div className="lg:col-span-6">
-                    <AttendanceCalendar userId={userId} userName={userName} />
+                    {isAttendanceEnabled ? (
+                        <AttendanceCalendar userId={userId} userName={userName} />
+                    ) : (
+                        renderComplaintBox('h-full')
+                    )}
                 </div>
 
             </div>

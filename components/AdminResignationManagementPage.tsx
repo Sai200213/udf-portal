@@ -10,7 +10,7 @@ import { getEmployeeLookupMap } from '../src/services/employeeService';
 import { getEffectiveApprovalLevel, isRoleAssignedToSite } from '../src/utils/workflowHelper';
 import { useData } from '../src/contexts/DataContext';
 import SecureDocumentLink from '../src/components/common/SecureDocumentLink';
-import { fetchResignationRequestsByStatus } from '../src/services/requestService';
+import { fetchResignationRequestsByStatus, processDueResignations } from '../src/services/requestService';
 
 interface AdminResignationManagementPageProps {
   resignationRequests: ResignationRequest[];
@@ -76,7 +76,12 @@ const AdminResignationManagementPage: React.FC<AdminResignationManagementPagePro
     if (filterStatus === RequestStatus.APPROVED || filterStatus === RequestStatus.REJECTED || filterStatus === 'ALL') {
       setIsLoadingHistorical(true);
       fetchResignationRequestsByStatus(filterStatus, allowedSiteIds, 200)
-        .then(data => setHistoricalRequests(data))
+        .then(data => {
+          setHistoricalRequests(data);
+          if (isSuperAdmin && data.length > 0) {
+            processDueResignations(data).catch(() => {});
+          }
+        })
         .catch(err => console.error('Failed to fetch historical resignation data:', err))
         .finally(() => setIsLoadingHistorical(false));
     } else {

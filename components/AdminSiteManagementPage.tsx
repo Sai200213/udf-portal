@@ -66,13 +66,16 @@ const AdminSiteManagementPage: React.FC<AdminSiteManagementPageProps> = ({ sites
   const [viewType, setViewType] = useState<'cards' | 'hierarchy'>('cards');
   const [showSubUnitsForSite, setShowSubUnitsForSite] = useState<string | null>(null);
 
-  // Super Admin or roles with site management permissions can create and manage sites (UDF-AUD-50, 128, 478)
+  // Full management vs basic info editing (UDF-AUD-50, 128, 478)
   const hasManagePerm = Boolean(isSuperAdmin) ||
     (!userRole?.isDisabled && (
       Boolean(userRole?.permissions?.includes(Permission.SITES_MANAGE)) ||
       Boolean(userRole?.permissions?.includes(Permission.MANAGE_SITES)) ||
       Boolean((userRole?.permissions as any)?.includes('MANAGE_ALL_SITES'))
     ));
+
+  const hasEditInfoPerm = hasManagePerm ||
+    (!userRole?.isDisabled && Boolean(userRole?.permissions?.includes(Permission.SITES_EDIT_INFO)));
 
   // Fetch headcounts on load
   React.useEffect(() => {
@@ -194,27 +197,30 @@ const AdminSiteManagementPage: React.FC<AdminSiteManagementPageProps> = ({ sites
   const handleDeleteDesignation = async (name: string) => {
     setIsDeletingDesignation(true);
     try {
-      const { collection, query, where, getDocs } = await import('firebase/firestore');
+      const { collection, query, where, getCountFromServer } = await import('firebase/firestore');
       const { db } = await import('../src/firebase/config');
 
-      // 1. Check if any employee is using this designation
+      // 1. Count employees using this designation without downloading docs (COST-06)
       const empQ = query(collection(db, 'employees'), where('designation', '==', name));
-      const empSnap = await getDocs(empQ);
-      if (!empSnap.empty) {
-        onNotify(`Cannot delete designation "${name}" because it is actively assigned to ${empSnap.size} employee(s) in the system.`, "error");
+      const empCountSnap = await getCountFromServer(empQ);
+      const empCount = empCountSnap.data().count;
+      if (empCount > 0) {
+        onNotify(`Cannot delete designation "${name}" because it is actively assigned to ${empCount} employee(s) in the system.`, "error");
         setIsDeleteDesignationConfirmOpen(false);
         setDesignationToDelete(null);
         return;
       }
 
-      // 2. Check if any pending onboarding submission is using this designation (either at top-level or inside formData)
+      // 2. Count pending onboarding submissions using this designation via server aggregation (COST-06)
       const subQ1 = query(collection(db, 'onboarding_submissions'), where('designation', '==', name));
-      const subSnap1 = await getDocs(subQ1);
       const subQ2 = query(collection(db, 'onboarding_submissions'), where('formData.db307195-cf54-4a6e-9056-f3974b050c4d', '==', name));
-      const subSnap2 = await getDocs(subQ2);
+      const [subCount1Snap, subCount2Snap] = await Promise.all([
+        getCountFromServer(subQ1),
+        getCountFromServer(subQ2)
+      ]);
+      const total = subCount1Snap.data().count + subCount2Snap.data().count;
 
-      if (!subSnap1.empty || !subSnap2.empty) {
-        const total = subSnap1.size + subSnap2.size;
+      if (total > 0) {
         onNotify(`Cannot delete designation "${name}" because it is actively used in ${total} pending onboarding application(s).`, "error");
         setIsDeleteDesignationConfirmOpen(false);
         setDesignationToDelete(null);
@@ -430,24 +436,43 @@ const AdminSiteManagementPage: React.FC<AdminSiteManagementPageProps> = ({ sites
   };
 
   const handleSaveEdit = async () => {
-    if (editingSite && hasManagePerm) {
-      const existingIds = Array.isArray(editingSite.supervisorIds) ? editingSite.supervisorIds.filter(Boolean) : [];
-      const mergedSupervisorIds = editingSite.supervisorId
-        ? Array.from(new Set([editingSite.supervisorId, ...existingIds]))
-        : existingIds;
-      const siteToSave: Site = {
-        ...editingSite,
-        supervisorIds: mergedSupervisorIds
-      };
+    if (editingSite && hasEditInfoPerm) {
+      if (!hasManagePerm && !(Array.isArray(allowedSiteIds) && allowedSiteIds.includes(editingSite.id))) {
+        onNotify("You are not authorized to edit this site.", "error");
+        return;
+      }
 
       const { getSites } = await import('../src/services/siteService');
       const allCurrentSites = await getSites();
       const baseSites = allCurrentSites.length > 0 ? allCurrentSites : sites;
+      const existingSite = baseSites.find(s => s.id === editingSite.id);
+
+      let siteToSave: Site;
+      if (hasManagePerm || !existingSite) {
+        const existingIds = Array.isArray(editingSite.supervisorIds) ? editingSite.supervisorIds.filter(Boolean) : [];
+        const mergedSupervisorIds = editingSite.supervisorId
+          ? Array.from(new Set([editingSite.supervisorId, ...existingIds]))
+          : existingIds;
+        siteToSave = {
+          ...editingSite,
+          supervisorIds: mergedSupervisorIds
+        };
+      } else {
+        // SITES_EDIT_INFO only updates site info (name, location, designations, sub-units) without altering status/supervisor/mandates (UDF-AUD-128)
+        siteToSave = {
+          ...existingSite,
+          name: editingSite.name,
+          location: editingSite.location,
+          allowedDesignations: editingSite.allowedDesignations,
+          subUnits: editingSite.subUnits
+        };
+      }
+
       const updatedSites = baseSites.map(s => s.id === editingSite.id ? siteToSave : s);
       setSites(updatedSites);
       saveAllSites(updatedSites).catch(err => console.error("Failed to save sites:", err));
 
-      if (logAction) logAction('UPDATE', 'SITES', `Updated details for site: ${editingSite.name}`);
+      if (logAction) logAction('UPDATE', 'SITES', `Updated details for site: ${siteToSave.name}`);
       onNotify("Site details updated.");
       setIsEditModalOpen(false);
       setEditingSite(null);
@@ -503,8 +528,10 @@ const AdminSiteManagementPage: React.FC<AdminSiteManagementPageProps> = ({ sites
         }
       }
 
-      // Update active sites list in local state
+      // Update active sites list in local state + shared cache
       const updatedSites = sites.filter(s => s.id !== siteToDelete.id);
+      const { setCachedConfig } = await import('../src/services/configCache');
+      setCachedConfig('sites', updatedSites);
       setSites(updatedSites);
 
       onNotify(res.data?.message || `Site "${siteToDelete.name}" successfully moved to Recycle Bin.`, 'success');
@@ -689,7 +716,7 @@ const AdminSiteManagementPage: React.FC<AdminSiteManagementPageProps> = ({ sites
                       >
                         <Users size={16} className="mr-2" /> View Personnel
                       </Button>
-                      {hasManagePerm && (
+                      {hasEditInfoPerm && (
                         <div className="flex gap-2">
                           <Button
                             variant="ghost"
@@ -702,16 +729,18 @@ const AdminSiteManagementPage: React.FC<AdminSiteManagementPageProps> = ({ sites
                           >
                             <Edit3 size={14} className="mr-1.5" /> Edit
                           </Button>
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            className={`p-2 border border-gray-100 ${site.status === 'Active' ? 'text-gray-400 hover:text-red-500' : 'text-green-500 hover:bg-green-50'}`}
-                            onClick={() => toggleSiteStatus(site.id)}
-                            title={site.status === 'Active' ? "Deactivate Site" : "Activate Site"}
-                          >
-                            <Power size={14} />
-                          </Button>
-                          {isSuperAdmin && count === 0 && (
+                          {hasManagePerm && (
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              className={`p-2 border border-gray-100 ${site.status === 'Active' ? 'text-gray-400 hover:text-red-500' : 'text-green-500 hover:bg-green-50'}`}
+                              onClick={() => toggleSiteStatus(site.id)}
+                              title={site.status === 'Active' ? "Deactivate Site" : "Activate Site"}
+                            >
+                              <Power size={14} />
+                            </Button>
+                          )}
+                          {hasManagePerm && isSuperAdmin && count === 0 && (
                             <Button
                               variant="ghost"
                               size="sm"
@@ -803,15 +832,17 @@ const AdminSiteManagementPage: React.FC<AdminSiteManagementPageProps> = ({ sites
                           </div>
                         </td>
                         <td className="px-6 py-4 text-right">
-                          {hasManagePerm && (
+                          {hasEditInfoPerm && (
                             <div className="flex items-center justify-end space-x-1">
                               <button onClick={() => { setEditingSite({ ...site }); setIsEditModalOpen(true); }} className="p-1.5 text-slate-400 hover:text-blue-600 hover:bg-blue-50 rounded-lg transition-colors" title="Edit Site">
                                 <Edit3 size={16} />
                               </button>
-                              <button onClick={() => toggleSiteStatus(site.id)} className={`p-1.5 rounded-lg transition-colors ${site.status === 'Active' ? 'text-slate-400 hover:text-red-500 hover:bg-red-50' : 'text-green-600 hover:bg-green-50'}`} title="Toggle Status">
-                                <Power size={16} />
-                              </button>
-                              {isSuperAdmin && count === 0 && (
+                              {hasManagePerm && (
+                                <button onClick={() => toggleSiteStatus(site.id)} className={`p-1.5 rounded-lg transition-colors ${site.status === 'Active' ? 'text-slate-400 hover:text-red-500 hover:bg-red-50' : 'text-green-600 hover:bg-green-50'}`} title="Toggle Status">
+                                  <Power size={16} />
+                                </button>
+                              )}
+                              {hasManagePerm && isSuperAdmin && count === 0 && (
                                 <button
                                   onClick={() => {
                                     setSiteToDelete(site);
@@ -972,63 +1003,67 @@ const AdminSiteManagementPage: React.FC<AdminSiteManagementPageProps> = ({ sites
             <Input label="Site Name" value={editingSite.name} onChange={e => setEditingSite({ ...editingSite, name: e.target.value })} />
             <Input label="Location" value={editingSite.location} onChange={e => setEditingSite({ ...editingSite, location: e.target.value })} />
 
-            <Select
-              label="Assigned Supervisor / Staff In-Charge"
-              value={(() => {
-                if (editingSite.supervisorId && staffUsers.some(s => s.id === editingSite.supervisorId)) {
-                  return editingSite.supervisorId;
-                }
-                const fromList = editingSite.supervisorIds?.find(id => staffUsers.some(s => s.id === id));
-                if (fromList) return fromList;
-                const fromStaff = staffUsers.find(s => s.sitesManaged?.includes(editingSite.id));
-                if (fromStaff) return fromStaff.id;
-                return '';
-              })()}
-              onChange={e => {
-                const newId = e.target.value;
-                setEditingSite({
-                  ...editingSite,
-                  supervisorId: newId,
-                  supervisorIds: newId ? [newId] : []
-                });
-              }}
-            >
-              <option value="">Unassigned</option>
-              {staffUsers.filter(staff => !staff.isDisabled && (staff as any).status !== 'Inactive' && !(staff as any).deletedAt).map(staff => (
-                <option key={staff.id} value={staff.id}>
-                  {staff.name} ({roles.find(r => r.id === staff.roleId)?.name || 'Staff'})
-                </option>
-              ))}
-            </Select>
+            {hasManagePerm && (
+              <>
+                <Select
+                  label="Assigned Supervisor / Staff In-Charge"
+                  value={(() => {
+                    if (editingSite.supervisorId && staffUsers.some(s => s.id === editingSite.supervisorId)) {
+                      return editingSite.supervisorId;
+                    }
+                    const fromList = editingSite.supervisorIds?.find(id => staffUsers.some(s => s.id === id));
+                    if (fromList) return fromList;
+                    const fromStaff = staffUsers.find(s => s.sitesManaged?.includes(editingSite.id));
+                    if (fromStaff) return fromStaff.id;
+                    return '';
+                  })()}
+                  onChange={e => {
+                    const newId = e.target.value;
+                    setEditingSite({
+                      ...editingSite,
+                      supervisorId: newId,
+                      supervisorIds: newId ? [newId] : []
+                    });
+                  }}
+                >
+                  <option value="">Unassigned</option>
+                  {staffUsers.filter(staff => !staff.isDisabled && (staff as any).status !== 'Inactive' && !(staff as any).deletedAt).map(staff => (
+                    <option key={staff.id} value={staff.id}>
+                      {staff.name} ({roles.find(r => r.id === staff.roleId)?.name || 'Staff'})
+                    </option>
+                  ))}
+                </Select>
 
-            <div className="pt-2 border-t border-gray-100 mt-2">
-              <label className="text-xs font-black text-slate-500 uppercase tracking-widest flex items-center mb-3 mt-4">
-                <ShieldHalf size={14} className="mr-1.5 text-blue-600" /> Required Global Client IDs
-              </label>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                {portalConfig.clientIdDefinitions?.filter(def => !def.isDisabled || (editingSite.requiredClientIdIds || []).includes(def.id)).map(def => (
-                  <label key={def.id} className={`flex items-center space-x-2 p-2 rounded border cursor-pointer transition-colors ${(editingSite.requiredClientIdIds || []).includes(def.id) ? 'bg-blue-50 border-blue-200' : 'bg-gray-50 border-gray-100 hover:border-gray-200'} ${def.isDisabled ? 'opacity-60 grayscale' : ''}`}>
-                    <input
-                      type="checkbox"
-                      checked={(editingSite.requiredClientIdIds || []).includes(def.id)}
-                      onChange={(e) => {
-                        const current = editingSite.requiredClientIdIds || [];
-                        const next = e.target.checked
-                          ? [...current, def.id]
-                          : current.filter(id => id !== def.id);
-                        setEditingSite({ ...editingSite, requiredClientIdIds: next });
-                      }}
-                      className="w-4 h-4 text-blue-600 border-gray-300 rounded focus:ring-blue-500"
-                    />
-                    <div className="flex flex-col">
-                      <span className="text-sm font-medium text-gray-700">{def.name}</span>
-                      {def.description && <span className="text-[10px] text-gray-400 leading-tight">{def.description}</span>}
-                    </div>
+                <div className="pt-2 border-t border-gray-100 mt-2">
+                  <label className="text-xs font-black text-slate-500 uppercase tracking-widest flex items-center mb-3 mt-4">
+                    <ShieldHalf size={14} className="mr-1.5 text-blue-600" /> Required Global Client IDs
                   </label>
-                ))}
-              </div>
-              <p className="text-xs text-gray-400 mt-2">Pick from the <span className="text-blue-600 font-medium">Client ID Library</span> to enable real-time validation.</p>
-            </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {portalConfig.clientIdDefinitions?.filter(def => !def.isDisabled || (editingSite.requiredClientIdIds || []).includes(def.id)).map(def => (
+                      <label key={def.id} className={`flex items-center space-x-2 p-2 rounded border cursor-pointer transition-colors ${(editingSite.requiredClientIdIds || []).includes(def.id) ? 'bg-blue-50 border-blue-200' : 'bg-gray-50 border-gray-100 hover:border-gray-200'} ${def.isDisabled ? 'opacity-60 grayscale' : ''}`}>
+                        <input
+                          type="checkbox"
+                          checked={(editingSite.requiredClientIdIds || []).includes(def.id)}
+                          onChange={(e) => {
+                            const current = editingSite.requiredClientIdIds || [];
+                            const next = e.target.checked
+                              ? [...current, def.id]
+                              : current.filter(id => id !== def.id);
+                            setEditingSite({ ...editingSite, requiredClientIdIds: next });
+                          }}
+                          className="w-4 h-4 text-blue-600 border-gray-300 rounded focus:ring-blue-500"
+                        />
+                        <div className="flex flex-col">
+                          <span className="text-sm font-medium text-gray-700">{def.name}</span>
+                          {def.description && <span className="text-[10px] text-gray-400 leading-tight">{def.description}</span>}
+                        </div>
+                      </label>
+                    ))}
+                  </div>
+                  <p className="text-xs text-gray-400 mt-2">Pick from the <span className="text-blue-600 font-medium">Client ID Library</span> to enable real-time validation.</p>
+                </div>
+              </>
+            )}
 
 
             {/* Allowed Designations Section */}
@@ -1104,31 +1139,33 @@ const AdminSiteManagementPage: React.FC<AdminSiteManagementPageProps> = ({ sites
               </div>
             </div>
 
-            {/* 3rd-Party BGV Mandate */}
-            <div className="pt-3 border-t border-gray-100">
-              <label className="flex items-center justify-between p-3 rounded-xl border border-purple-200 bg-purple-50/50 cursor-pointer hover:bg-purple-50 transition-colors">
-                <div className="flex items-center space-x-3">
-                  <div className="p-2 rounded-lg bg-purple-100 text-purple-700">
-                    <ShieldCheck size={18} />
-                  </div>
-                  <div>
-                    <div className="text-sm font-bold text-gray-900 flex items-center gap-1.5">
-                      Mandate 3rd-Party BGV Clearance
-                      <span className="text-[10px] uppercase font-black px-1.5 py-0.5 rounded bg-purple-200 text-purple-800">Client Mandate</span>
+            {/* 3rd-Party BGV Mandate (Site Manager / SuperAdmin only) */}
+            {hasManagePerm && (
+              <div className="pt-3 border-t border-gray-100">
+                <label className="flex items-center justify-between p-3 rounded-xl border border-purple-200 bg-purple-50/50 cursor-pointer hover:bg-purple-50 transition-colors">
+                  <div className="flex items-center space-x-3">
+                    <div className="p-2 rounded-lg bg-purple-100 text-purple-700">
+                      <ShieldCheck size={18} />
                     </div>
-                    <p className="text-xs text-gray-500">
-                      Employees deployed to this site (e.g. Wipro, Capgemini) will automatically require 3rd-party background verification.
-                    </p>
+                    <div>
+                      <div className="text-sm font-bold text-gray-900 flex items-center gap-1.5">
+                        Mandate 3rd-Party BGV Clearance
+                        <span className="text-[10px] uppercase font-black px-1.5 py-0.5 rounded bg-purple-200 text-purple-800">Client Mandate</span>
+                      </div>
+                      <p className="text-xs text-gray-500">
+                        Employees deployed to this site (e.g. Wipro, Capgemini) will automatically require 3rd-party background verification.
+                      </p>
+                    </div>
                   </div>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={Boolean(editingSite.requiresBgv)}
-                  onChange={(e) => setEditingSite({ ...editingSite, requiresBgv: e.target.checked })}
-                  className="w-5 h-5 text-purple-600 rounded border-gray-300 focus:ring-purple-500 cursor-pointer"
-                />
-              </label>
-            </div>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(editingSite.requiresBgv)}
+                    onChange={(e) => setEditingSite({ ...editingSite, requiresBgv: e.target.checked })}
+                    className="w-5 h-5 text-purple-600 rounded border-gray-300 focus:ring-purple-500 cursor-pointer"
+                  />
+                </label>
+              </div>
+            )}
 
             {/* Sub-unit Management Section */}
             <div className="pt-4 border-t border-gray-100">
