@@ -316,8 +316,10 @@ service cloud.firestore {
         resource.data.get('activeSessionUid', '') == request.auth.uid ||
         (request.auth.token.get('email_verified', false) == true && resource.data.ownerEmail != null && resource.data.ownerEmail == request.auth.token.email)
       ));
-      // Anyone authenticated can create their draft by recovery code ID
-      allow create: if isPortalWritable() && isAuthenticated();
+      // Anyone authenticated can create their draft by recovery code ID (bind ownerUid to caller unless admin)
+      allow create: if isPortalWritable() && isAuthenticated() && (
+        isAdmin() || request.resource.data.get('ownerUid', '') == request.auth.uid
+      );
       // Updates allowed if admin, original owner, matching Google email, or matching active session
       allow update: if (isPortalWritable() || isSuperAdmin()) && (isAdmin() || (isAuthenticated() && (
         resource.data.ownerUid == request.auth.uid || 

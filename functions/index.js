@@ -4445,6 +4445,7 @@ exports.recordReferralMetricServer = secureOnCall(async (request) => {
     }
 
     const db = admin.firestore();
+    await assertPortalWritable(db, Boolean(request.auth?.token?.isSuperAdmin));
     const cleanIp = resolveClientIp(request);
 
     const rl = await checkDistributedRateLimit(db, `ref_${cleanIp}_${metric}`, 20, 60 * 1000);
@@ -4586,6 +4587,20 @@ exports.getUploadUrl = secureOnCall(async (request) => {
     const token = request.auth.token || {};
     const verifiedEmail = (token.email_verified === true && token.email) ? token.email.toLowerCase().trim() : '';
 
+    const db = admin.firestore();
+    let isSuperAdminCaller = token.isSuperAdmin === true;
+    if (!isSuperAdminCaller) {
+        const pcSnap = await getCachedServerDoc(db, 'settings/portal_config', 15000);
+        const pc = pcSnap.exists ? (pcSnap.data() || {}) : {};
+        if (pc.manualEmergencyLock === true || pc.manualReadOnly === true || pc.blockUploadsOnLimit === true) {
+            const staffAuthz = await resolveStaffAuthz(db, uid, token, { allowEmployee: true }).catch(() => null);
+            if (!staffAuthz?.isSuperAdmin) {
+                throw new functions.https.HttpsError('failed-precondition', 'File uploads are temporarily paused by portal safeguards.');
+            }
+            isSuperAdminCaller = true;
+        }
+    }
+
     // ── Input Validation ──────────────────────────────────────────────────────
     if (!context || !storagePath || !contentType) {
         throw new functions.https.HttpsError('invalid-argument', 'Missing required fields: context, storagePath, contentType.');
@@ -4629,7 +4644,6 @@ exports.getUploadUrl = secureOnCall(async (request) => {
         throw new functions.https.HttpsError('invalid-argument', 'Profile uploads must reside under profile/, employees/, or staff_accounts/.');
     }
 
-    const db = admin.firestore();
     let isAuthorized = false;
 
     const getDocSites = (d = {}) => Array.from(new Set([
@@ -5632,6 +5646,7 @@ exports.submitCorrectionServer = secureOnCall(async (request) => {
 
     const cleanToken = token.trim();
     const db = admin.firestore();
+    await assertPortalWritable(db, Boolean(request.auth?.token?.isSuperAdmin));
     const docRef = db.collection('correction_requests').doc(cleanToken);
     const docSnap = await docRef.get();
 

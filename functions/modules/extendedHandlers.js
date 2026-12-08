@@ -1320,6 +1320,7 @@ exports.sendNotificationServer = secureOnCall({ timeoutSeconds: 30 }, async (req
     const authz = await resolveStaffAuthz(db, uid, token, { allowEmployee: true });
     const isSuperAdmin = authz.isSuperAdmin;
     const isAdmin = authz.isActiveStaff;
+    await assertPortalWritable(db, isSuperAdmin);
 
     const trimmedTarget = targetUserId.trim();
 
