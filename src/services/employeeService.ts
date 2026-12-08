@@ -2400,35 +2400,24 @@ export const subscribeToEmployeeByUid = (
     };
 };
 
-export const updateEmployeeLeaveBalance = async (employeeId: string, leaveType: string, daysToDeduct: number) => {
-    let empRef = doc(db, EMPLOYEES_COLLECTION, employeeId);
-    let empSnap = await getDoc(empRef);
-
-    if (!empSnap.exists()) {
-        const q = query(collection(db, EMPLOYEES_COLLECTION), where("employeeId", "==", employeeId), limit(1));
-        const qSnap = await getDocs(q);
-        if (!qSnap.empty) {
-            empRef = qSnap.docs[0].ref;
-            empSnap = qSnap.docs[0] as any;
-        }
-    }
-
-    if (empSnap.exists()) {
-        const data = empSnap.data() as FirestoreEmployee;
-        const keyMap: Record<string, string> = {
-            'Casual Leave': 'casual',
-            'Sick Leave': 'sick',
-            'Earned Leave': 'earned',
-            'Privilege Leave': 'privilege'
-        };
-        const balanceKey = keyMap[leaveType] || leaveType.toLowerCase();
-
-        await updateDoc(empRef, {
-            [`leaveBalance.${balanceKey}`]: increment(-daysToDeduct)
-        });
-    } else {
-        console.warn(`Employee ${employeeId} not found for balance update.`);
-    }
+export const updateEmployeeLeaveBalance = async (
+    employeeId: string,
+    leaveType: string,
+    daysToDeduct: number,
+    reason?: string
+) => {
+    const deltaDays = -Number(daysToDeduct || 0);
+    if (!employeeId || !leaveType || !Number.isFinite(deltaDays) || deltaDays === 0) return;
+    const fn = httpsCallable<
+        { employeeId: string; leaveType: string; deltaDays: number; reason?: string },
+        { success: boolean; newBalance: number }
+    >(functions, 'adjustLeaveBalanceServer');
+    await fn({
+        employeeId,
+        leaveType,
+        deltaDays,
+        ...(reason ? { reason } : {})
+    });
 };
 
 export const updateSubmissionEmployeeId = async (submissionId: string, oldId: string, newId: string) => {

@@ -85,7 +85,7 @@ const ProfileAvatar: React.FC<ProfileAvatarProps> = ({
         setIsUploading(true);
         try {
             const targetCollection = (collection === 'staffUsers' || collection === 'staff') ? 'staff_accounts' : collection;
-            const downloadURL = await uploadProfilePhoto(userId, file, targetCollection === 'staff_accounts' ? 'staff_accounts' : 'employees');
+            const downloadURL = await uploadProfilePhoto(userId, file, targetCollection === 'staff_accounts' ? 'staff_accounts' : 'employees', photoURL);
             setPhotoURL(downloadURL);
 
             // Update Firestore (UDF-AUD-15, UDF-AUD-116)

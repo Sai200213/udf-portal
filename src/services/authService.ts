@@ -93,38 +93,7 @@ export const getEmployeeProfile = async (firebaseUser: FirebaseUser): Promise<Us
             }
         }
 
-        // 3. Fallback: Query active record by linkedGoogleEmail only for verified Google sessions (UDF-AUD-08, UDF-AUD-166)
-        const hasGoogleProvider = Array.isArray(firebaseUser.providerData) &&
-            firebaseUser.providerData.some(p => p.providerId === 'google.com');
-        if (!empData && firebaseUser.email && firebaseUser.emailVerified && hasGoogleProvider) {
-            try {
-                const emailQuery = query(
-                    collection(db, 'employees'),
-                    where("linkedGoogleEmail", "==", firebaseUser.email),
-                    where("isActive", "==", true),
-                    limit(1)
-                );
-                const emailSnap = await getDocs(emailQuery);
-                if (!emailSnap.empty) {
-                    const candidateData = emailSnap.docs[0].data();
-                    const isCandidateBlocked = candidateData.isRelieved === true ||
-                        candidateData.isActive === false ||
-                        candidateData.status === 'Relieved' ||
-                        candidateData.status === 'relieved' ||
-                        candidateData.status === 'terminated';
-                    
-                    if (!isCandidateBlocked) {
-                        empData = candidateData;
-                        empDocId = emailSnap.docs[0].id;
-                    }
-                }
-            } catch (err) {
-                // Silently swallow permission denied errors for public guest users
-                log.debug('[authService] Google email lookup skipped or unauthorized:', err);
-            }
-        }
-
-        // 4. Fallback: Check 'onboarding_submissions' (for approved users)
+        // 3. Fallback: Check 'onboarding_submissions' (for approved users)
         if (!empData) {
             const subRef = doc(db, 'onboarding_submissions', firebaseUser.uid);
             let subSnap = await getDoc(subRef);

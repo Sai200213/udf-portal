@@ -26,7 +26,7 @@ interface AdminSiteManagementPageProps {
 }
 
 import { getSiteHeadcounts, getPaginatedEmployees } from '../src/services/employeeService';
-import { saveAllSites } from '../src/services/siteService';
+import { saveAllSites, updateSiteDetails } from '../src/services/siteService';
 import { useData } from '../src/contexts/DataContext';
 import { defaultFormSections } from '../src/constants/defaults';
 import { moveToRecycleBin, restoreFromRecycleBin } from '../src/services/recycleBinService';
@@ -134,7 +134,7 @@ const AdminSiteManagementPage: React.FC<AdminSiteManagementPageProps> = ({ sites
 
   // Self-healing / reconciliation: If any site has a stale supervisor ID, auto-reconcile it to the active staff user
   React.useEffect(() => {
-    if (!sites || sites.length === 0 || !staffUsers || staffUsers.length === 0) return;
+    if (!hasManagePerm || !sites || sites.length === 0 || !staffUsers || staffUsers.length === 0) return;
 
     let needsUpdate = false;
     const reconciled = sites.map(site => {
@@ -442,31 +442,40 @@ const AdminSiteManagementPage: React.FC<AdminSiteManagementPageProps> = ({ sites
         return;
       }
 
+      if (!hasManagePerm) {
+        // SITES_EDIT_INFO routes through updateSiteInfoServer so branch ownership and allowlisted fields are enforced server-side (UDF-AUD-494)
+        try {
+          const updatedSite = await updateSiteDetails(editingSite.id, {
+            name: editingSite.name,
+            location: editingSite.location,
+            allowedDesignations: editingSite.allowedDesignations,
+            subUnits: editingSite.subUnits
+          });
+          setSites(prev => prev.map(s => s.id === updatedSite.id ? updatedSite : s));
+          onNotify("Site details updated.");
+          setIsEditModalOpen(false);
+          setEditingSite(null);
+        } catch (err: any) {
+          console.error("Failed to update site details:", err);
+          const msg = err?.message || err?.details || "Failed to update site details.";
+          onNotify(msg.replace(/^Error:\s*/i, ''), "error");
+        }
+        return;
+      }
+
       const { getSites } = await import('../src/services/siteService');
       const allCurrentSites = await getSites();
       const baseSites = allCurrentSites.length > 0 ? allCurrentSites : sites;
       const existingSite = baseSites.find(s => s.id === editingSite.id);
 
-      let siteToSave: Site;
-      if (hasManagePerm || !existingSite) {
-        const existingIds = Array.isArray(editingSite.supervisorIds) ? editingSite.supervisorIds.filter(Boolean) : [];
-        const mergedSupervisorIds = editingSite.supervisorId
-          ? Array.from(new Set([editingSite.supervisorId, ...existingIds]))
-          : existingIds;
-        siteToSave = {
-          ...editingSite,
-          supervisorIds: mergedSupervisorIds
-        };
-      } else {
-        // SITES_EDIT_INFO only updates site info (name, location, designations, sub-units) without altering status/supervisor/mandates (UDF-AUD-128)
-        siteToSave = {
-          ...existingSite,
-          name: editingSite.name,
-          location: editingSite.location,
-          allowedDesignations: editingSite.allowedDesignations,
-          subUnits: editingSite.subUnits
-        };
-      }
+      const existingIds = Array.isArray(editingSite.supervisorIds) ? editingSite.supervisorIds.filter(Boolean) : [];
+      const mergedSupervisorIds = editingSite.supervisorId
+        ? Array.from(new Set([editingSite.supervisorId, ...existingIds]))
+        : existingIds;
+      const siteToSave: Site = {
+        ...editingSite,
+        supervisorIds: mergedSupervisorIds
+      };
 
       const updatedSites = baseSites.map(s => s.id === editingSite.id ? siteToSave : s);
       setSites(updatedSites);

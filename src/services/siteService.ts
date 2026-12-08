@@ -1,10 +1,11 @@
 import log from "@/src/utils/logger";
 
-import { db } from '../firebase/config';
+import { db, functions } from '../firebase/config';
 import { doc, getDoc, setDoc, runTransaction } from 'firebase/firestore';
-import { Site } from '../../types';
+import { httpsCallable } from 'firebase/functions';
+import { Site, SubUnit } from '../../types';
 import { logSystemAction } from './auditService';
-import { dedupConfigFetch, setCachedConfig } from './configCache';
+import { dedupConfigFetch, getCachedConfig, invalidateConfigCache, setCachedConfig } from './configCache';
 
 const SETTINGS_COLLECTION = 'settings';
 const SITES_DOC_ID = 'sites';
@@ -25,41 +26,41 @@ const stripUndefined = (obj: any): any => {
 };
 
 /**
- * Updates specific details for a single site within the 'sites' setting document atomically via transaction (UDF-AUD-308).
+ * Updates allowed operational details for a single site via updateSiteInfoServer (UDF-AUD-494).
  */
 export const updateSiteDetails = async (
     siteId: string,
-    updates: { address?: string; googleMapsLink?: string; contactNumber?: string; allowedDesignations?: string[] }
-): Promise<void> => {
-    const sitesRef = doc(db, SETTINGS_COLLECTION, SITES_DOC_ID);
-
+    updates: {
+        name?: string;
+        location?: string;
+        address?: string;
+        googleMapsLink?: string;
+        contactNumber?: string;
+        allowedDesignations?: string[];
+        subUnits?: SubUnit[];
+    }
+): Promise<Site> => {
     try {
-        let updatedSiteName = siteId;
-        let resultingSites: Site[] | null = null;
-        await runTransaction(db, async (tx) => {
-            const snap = await tx.get(sitesRef);
-            if (!snap.exists()) throw new Error("Sites configuration not found");
+        const cleanedUpdates = stripUndefined(updates);
+        const fn = httpsCallable<
+            { siteId: string; updates: Record<string, any> },
+            { success: boolean; site: Site }
+        >(functions, 'updateSiteInfoServer');
+        const res = await fn({ siteId, updates: cleanedUpdates });
+        const updatedSite = res.data?.site;
+        if (!updatedSite) {
+            throw new Error("Updated site payload was not returned by server.");
+        }
 
-            const currentSites = (snap.data().sites as Site[]) || [];
-            const siteIndex = currentSites.findIndex(s => s.id === siteId);
-
-            if (siteIndex === -1) throw new Error("Site not found");
-
-            const updatedSite = { ...currentSites[siteIndex], ...updates };
-            updatedSiteName = updatedSite.name || siteId;
-            const newSites = [...currentSites];
-            newSites[siteIndex] = updatedSite;
-            const cleanedNewSites = stripUndefined(newSites);
-            resultingSites = cleanedNewSites;
-
-            tx.set(sitesRef, { sites: cleanedNewSites }, { merge: true });
-        });
-        if (resultingSites) {
-            setCachedConfig('sites', resultingSites);
+        const cachedSites = getCachedConfig<Site[]>('sites');
+        if (Array.isArray(cachedSites)) {
+            const nextSites = cachedSites.map(s => s.id === updatedSite.id ? updatedSite : s);
+            setCachedConfig('sites', nextSites);
+        } else {
+            invalidateConfigCache('sites');
         }
         log.log(`Updated site details for ${siteId}`);
-        await logSystemAction('UPDATE', 'SITES', `Updated site details for "${updatedSiteName}" (${siteId})`);
-
+        return updatedSite;
     } catch (error) {
         console.error("Error updating site details:", error);
         throw error;

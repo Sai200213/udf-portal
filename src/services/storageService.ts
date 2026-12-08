@@ -245,6 +245,16 @@ export const setCachedSignedUrl = (path: string, url: string): void => {
     } catch {}
 };
 
+export const invalidateSignedUrl = (path: string): void => {
+    if (!path) return;
+    memSignedUrlCache.delete(getScopedKey(path));
+    pendingUrlRequests.delete(getScopedKey(path));
+    if (typeof window === 'undefined') return;
+    try {
+        sessionStorage.removeItem(getStorageCacheKey(path));
+    } catch {}
+};
+
 /**
  * Resolves a secure storage path by returning a cached/signed URL.
  * Deduplicates simultaneous in-flight requests and caches per UID in memory + sessionStorage.
@@ -556,19 +566,55 @@ export const uploadSubmissionAttachment = async (
 
 /**
  * Upload a profile photo for a user (employee or staff).
- * Compresses the image client-side before uploading.
+ * Compresses the image client-side before uploading and cleans up legacy differently-named avatar files (UDF-AUD-164).
  */
 export const uploadProfilePhoto = async (
     userId: string,
     file: File,
-    userType: 'employees' | 'staff_accounts' = 'employees'
+    userType: 'employees' | 'staff_accounts' = 'employees',
+    previousPhotoPath?: string
 ): Promise<string> => {
     try {
         const compressed = await compressImage(file, 400, 0.8);
         const folder = userType === 'staff_accounts' ? 'staff_accounts' : 'employees';
         const storagePath = `${folder}/${userId}/profile/avatar.jpg`;
         try {
-            return await uploadViaSignedUrl('profile', storagePath, compressed);
+            const uploadedPath = await uploadViaSignedUrl('profile', storagePath, compressed);
+            invalidateSignedUrl(storagePath);
+
+            // Best-effort cleanup of older differently-named avatar files in Storage (UDF-AUD-164)
+            try {
+                const deleteFn = httpsCallable<
+                    { storagePath: string; pruneSiblingProfileFiles?: boolean },
+                    { success: boolean }
+                >(functions, 'deleteStoragePath');
+                await deleteFn({ storagePath, pruneSiblingProfileFiles: true }).catch(() => {});
+
+                if (previousPhotoPath && typeof previousPhotoPath === 'string') {
+                    let prevResolved = previousPhotoPath.trim();
+                    if (prevResolved.includes('firebasestorage.googleapis.com')) {
+                        const m = prevResolved.match(/\/o\/([^?#]+)/);
+                        if (m && m[1]) prevResolved = decodeURIComponent(m[1]);
+                    }
+                    prevResolved = prevResolved.replace(/\\/g, '/').replace(/^\/+/, '');
+                    if (
+                        prevResolved &&
+                        prevResolved !== storagePath &&
+                        prevResolved.includes('/profile/') &&
+                        !prevResolved.includes('..') &&
+                        !prevResolved.startsWith('http') &&
+                        !prevResolved.startsWith('data:') &&
+                        !prevResolved.startsWith('blob:')
+                    ) {
+                        invalidateSignedUrl(prevResolved);
+                        await deleteStorageFile(prevResolved).catch(() => {});
+                    }
+                }
+            } catch {
+                // Non-fatal: new avatar upload already succeeded
+            }
+
+            return uploadedPath;
         } catch (cfError: any) {
             console.error('[STORAGE] Signed URL upload failed:', cfError);
             throw new Error(cfError?.message || 'Secure upload service unavailable. Please retry.');

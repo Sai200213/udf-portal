@@ -8,10 +8,11 @@
     "dev:public": "cross-env VITE_APP_TARGET=public vite",
     "dev:admin": "cross-env VITE_APP_TARGET=admin vite",
     "dev:employee": "cross-env VITE_APP_TARGET=employee vite",
-    "build": "vite build",
-    "build:web:public": "cross-env VITE_APP_TARGET=public vite build && node scripts/generateStaticPages.js",
-    "build:web:admin": "cross-env VITE_APP_TARGET=admin vite build",
-    "build:web:employee": "cross-env VITE_APP_TARGET=employee vite build",
+    "build": "node scripts/checkSheetJsUpdate.mjs && vite build",
+    "build:web:public": "node scripts/checkSheetJsUpdate.mjs && cross-env VITE_APP_TARGET=public vite build && node scripts/generateStaticPages.js",
+    "build:web:admin": "node scripts/checkSheetJsUpdate.mjs && cross-env VITE_APP_TARGET=admin vite build",
+    "build:web:employee": "node scripts/checkSheetJsUpdate.mjs && cross-env VITE_APP_TARGET=employee vite build",
+    "check:xlsx": "node scripts/checkSheetJsUpdate.mjs --force",
     "build:admin": "cross-env VITE_APP_TARGET=admin npm run build && cd mobile-admin && npx cap copy",
     "build:employee": "cross-env VITE_APP_TARGET=employee npm run build && cd mobile-employee && npx cap copy",
     "sync:admin": "cross-env VITE_APP_TARGET=admin npm run build && cd mobile-admin && npx cap sync",
@@ -34,7 +35,7 @@
     "react-image-crop": "^11.0.10",
     "react-router-dom": "^7.15.1",
     "uuid": "^11.1.1",
-    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
+    "xlsx": "file:./vendor/xlsx-0.20.3.tgz"
   },
   "devDependencies": {
     "@types/node": "^22.14.0",

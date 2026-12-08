@@ -361,6 +361,8 @@ export const updateResignationRequest = async (request: ResignationRequest) => {
     await logSystemAction(action, 'EMPLOYEES', `Resignation request for ${request.employeeName} (${request.employeeId}) updated to ${request.status} (relieving: ${request.relievingDate})`);
 };
 
+const _attemptedAutoRelieveIds = new Set<string>();
+
 // Auto-relieve employees whose notice period has concluded
 export const processDueResignations = async (requests: ResignationRequest[]): Promise<void> => {
     if (!requests || requests.length === 0) return;
@@ -369,9 +371,10 @@ export const processDueResignations = async (requests: ResignationRequest[]): Pr
     const { relieveEmployee } = await import('./employeeService');
 
     for (const req of requests) {
-        if (req.status === 'Approved' && !req.isProcessed && req.relievingDate) {
+        if (req.status === 'Approved' && !req.isProcessed && req.relievingDate && !_attemptedAutoRelieveIds.has(req.id)) {
             const relDateStr = String(req.relievingDate).split('T')[0];
             if (relDateStr <= todayStr) {
+                _attemptedAutoRelieveIds.add(req.id);
                 try {
                     await relieveEmployee(req.employeeId, req.relievingDate, 'Resignation');
                     // Avoid client-side setDoc on resignations which fails for non-SuperAdmins under firestore.rules (UDF-AUD-269)

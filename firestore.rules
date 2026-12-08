@@ -172,12 +172,10 @@ service cloud.firestore {
       allow read: if docId in ['public_website', 'public_stats', 'sites', 'form_sections', 'portal_config', 'legacy_claim_config'] || isAuthenticated();
       allow write: if (isPortalWritable() || isSuperAdmin()) && (
         isSuperAdmin() || hasPermission('MANAGE_SYSTEM') ||
+        // SITES_EDIT_INFO must route through updateSiteInfoServer so siteId ownership & allowlisted fields are enforced (UDF-AUD-494)
         (docId == 'sites' && (
           hasPermission('SITES_MANAGE') ||
-          hasPermission('MANAGE_SITES') ||
-          (hasPermission('SITES_EDIT_INFO') &&
-            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['sites']) &&
-            request.resource.data.sites.size() == resource.data.sites.size())
+          hasPermission('MANAGE_SITES')
         )) ||
         (docId == 'workflows' && hasPermission('MANAGE_WORKFLOWS')) ||
         (docId == 'form_sections' && (hasPermission('MANAGE_FORMS') || hasPermission('MANAGE_FORM_SECTIONS'))) ||
@@ -509,6 +507,7 @@ service cloud.firestore {
     }
 
     // ─── Leave Balances ──────────────────────────────────────────────────────
+    // Mutable direct client edits disabled; all leave balance changes run server-side with immutable leave_ledger entries (UDF-AUD-44)
     match /leave_balances/{id} {
       allow read: if (isAdmin() && canStaffViewSite(resource.data.get('siteId', ''))) || (isAuthenticated() && (
         id == request.auth.uid || 
@@ -516,19 +515,22 @@ service cloud.firestore {
         isOwnerOfPortalId(id) || 
         isOwnerOfPortalId(resource.data.employeeId)
       ));
-      allow create: if (isPortalWritable() || isSuperAdmin()) && (isSuperAdmin() || (
-        isAdmin() && hasPermission('LEAVES_MANAGE_BALANCES') &&
-        canStaffViewSite(request.resource.data.get('siteId', ''))
-      ));
-      allow update: if (isPortalWritable() || isSuperAdmin()) && (isSuperAdmin() || (
-        isAdmin() && hasPermission('LEAVES_MANAGE_BALANCES') &&
-        canStaffViewSite(resource.data.get('siteId', '')) &&
-        canStaffViewSite(request.resource.data.get('siteId', ''))
-      ));
-      allow delete: if (isPortalWritable() || isSuperAdmin()) && (isSuperAdmin() || (
-        isAdmin() && hasPermission('LEAVES_MANAGE_BALANCES') &&
-        canStaffViewSite(resource.data.get('siteId', ''))
-      ));
+      allow create, update: if false;
+      allow delete: if (isPortalWritable() || isSuperAdmin()) && (
+        isSuperAdmin() || (isAdmin() && hasPermission('DELETE_EMPLOYEE'))
+      );
+    }
+
+    // ─── Immutable Leave Balance Ledger (UDF-AUD-44) ──────────────────────────
+    match /leave_ledger/{entryId} {
+      allow read: if (isSuperAdmin() || (isAdmin() && (hasPermission('LEAVES_VIEW') || hasPermission('LEAVES_APPROVE') || hasPermission('LEAVES_MANAGE_BALANCES')) && canStaffViewSite(resource.data.get('siteId', '')))) ||
+                     (isAuthenticated() && (
+                       resource.data.get('employeeDocId', '') == request.auth.uid ||
+                       resource.data.get('employeeId', '') == request.auth.uid ||
+                       isOwnerOfPortalId(resource.data.get('employeeDocId', '')) ||
+                       isOwnerOfPortalId(resource.data.get('employeeId', ''))
+                     ));
+      allow create, update, delete: if false;
     }
 
     // ─── Leave Policy ────────────────────────────────────────────────────────

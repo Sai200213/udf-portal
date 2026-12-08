@@ -1,6 +1,6 @@
 import { 
   collection, doc, getDoc, getDocs, setDoc, deleteDoc, 
-  updateDoc, query, orderBy, onSnapshot, serverTimestamp, where, limit 
+  updateDoc, query, orderBy, onSnapshot, serverTimestamp, where, limit, startAfter, documentId 
 } from 'firebase/firestore';
 import { httpsCallable } from 'firebase/functions';
 import { db, auth, functions } from '../firebase/config';
@@ -148,6 +148,52 @@ export async function restoreFromRecycleBin(
   }
 }
 
+async function _purgeRecycleBinRecord(recycleBinItemId: string, binData: any): Promise<void> {
+  const binDocRef = doc(db, RECYCLE_BIN_COLLECTION, recycleBinItemId);
+  const originalId = binData?.originalId;
+  if (originalId) {
+    try {
+      if (binData.itemType === 'STAFF') {
+        const { deleteStaffUser } = await import('./staffService');
+        await deleteStaffUser(originalId);
+      } else if (binData.itemType === 'EMPLOYEE') {
+        const { permanentDeleteEmployee } = await import('./employeeService');
+        await permanentDeleteEmployee(originalId);
+      } else if (binData.itemType === 'SUBMISSION') {
+        const { deleteSubmission } = await import('./employeeService');
+        await deleteSubmission(originalId);
+      } else if (binData.itemType === 'SITE') {
+        // Clean up soft-deleted vacancies linked to this site (UDF-AUD-95)
+        try {
+          const vacSnap = await getDocs(query(collection(db, 'vacancies'), where('siteId', '==', originalId)));
+          const vacDeletes = vacSnap.docs.filter(d => (d.data() as any).isDeleted === true).map(d => deleteDoc(d.ref));
+          await Promise.all(vacDeletes);
+        } catch (e) {
+          console.warn(`Could not purge vacancies for site ${originalId}:`, e);
+        }
+      } else if (binData.itemType === 'VACANCY') {
+        try {
+          await deleteDoc(doc(db, 'vacancies', originalId));
+        } catch (e) {
+          console.error(`Could not purge vacancy ${originalId}:`, e);
+          throw e;
+        }
+      } else if (binData.itemType === 'INVITE') {
+        try {
+          await deleteDoc(doc(db, 'referral_invites', originalId));
+        } catch (e) {
+          console.error(`Could not purge referral_invite ${originalId}:`, e);
+          throw e;
+        }
+      }
+    } catch (purgeErr) {
+      console.error(`Could not purge underlying ${binData.itemType} (${originalId}):`, purgeErr);
+      throw new Error(`Underlying ${binData.itemType} purge failed; keeping Recycle Bin entry for safety.`);
+    }
+  }
+  await deleteDoc(binDocRef);
+}
+
 /**
  * Permanently purge an item from the Recycle Bin.
  */
@@ -155,62 +201,35 @@ export async function permanentDeleteFromRecycleBin(recycleBinItemId: string): P
   const binDocRef = doc(db, RECYCLE_BIN_COLLECTION, recycleBinItemId);
   const snap = await getDoc(binDocRef);
   if (snap.exists()) {
-    const binData = snap.data();
-    const originalId = binData.originalId;
-    if (originalId) {
-      try {
-        if (binData.itemType === 'STAFF') {
-          const { deleteStaffUser } = await import('./staffService');
-          await deleteStaffUser(originalId);
-        } else if (binData.itemType === 'EMPLOYEE') {
-          const { permanentDeleteEmployee } = await import('./employeeService');
-          await permanentDeleteEmployee(originalId);
-        } else if (binData.itemType === 'SUBMISSION') {
-          const { deleteSubmission } = await import('./employeeService');
-          await deleteSubmission(originalId);
-        } else if (binData.itemType === 'SITE') {
-          // Clean up soft-deleted vacancies linked to this site (UDF-AUD-95)
-          try {
-            const vacSnap = await getDocs(query(collection(db, 'vacancies'), where('siteId', '==', originalId)));
-            const vacDeletes = vacSnap.docs.filter(d => (d.data() as any).isDeleted === true).map(d => deleteDoc(d.ref));
-            await Promise.all(vacDeletes);
-          } catch (e) {
-            console.warn(`Could not purge vacancies for site ${originalId}:`, e);
-          }
-        } else if (binData.itemType === 'VACANCY') {
-          try {
-            await deleteDoc(doc(db, 'vacancies', originalId));
-          } catch (e) {
-            console.error(`Could not purge vacancy ${originalId}:`, e);
-            throw e;
-          }
-        } else if (binData.itemType === 'INVITE') {
-          try {
-            await deleteDoc(doc(db, 'referral_invites', originalId));
-          } catch (e) {
-            console.error(`Could not purge referral_invite ${originalId}:`, e);
-            throw e;
-          }
-        }
-      } catch (purgeErr) {
-        console.error(`Could not purge underlying ${binData.itemType} (${originalId}):`, purgeErr);
-        throw new Error(`Underlying ${binData.itemType} purge failed; keeping Recycle Bin entry for safety.`);
-      }
-    }
+    await _purgeRecycleBinRecord(recycleBinItemId, snap.data());
+  } else {
+    await deleteDoc(binDocRef);
   }
-  await deleteDoc(binDocRef);
 }
 
 /**
- * Permanently purge all items currently in the Recycle Bin.
+ * Permanently purge all items currently in the Recycle Bin in capped pages (COST-06).
  */
 export async function emptyRecycleBin(): Promise<number> {
-  const snap = await getDocs(collection(db, RECYCLE_BIN_COLLECTION));
+  const PAGE_SIZE = 50;
   let count = 0;
-  for (let i = 0; i < snap.docs.length; i += 10) {
-    const chunk = snap.docs.slice(i, i + 10);
-    await Promise.all(chunk.map(d => permanentDeleteFromRecycleBin(d.id)));
-    count += chunk.length;
+  let lastDocId: string | null = null;
+
+  while (true) {
+    const q = lastDocId
+      ? query(collection(db, RECYCLE_BIN_COLLECTION), orderBy(documentId()), startAfter(lastDocId), limit(PAGE_SIZE))
+      : query(collection(db, RECYCLE_BIN_COLLECTION), orderBy(documentId()), limit(PAGE_SIZE));
+    const snap = await getDocs(q);
+    if (snap.empty) break;
+
+    lastDocId = snap.docs[snap.docs.length - 1].id;
+    for (let i = 0; i < snap.docs.length; i += 10) {
+      const chunk = snap.docs.slice(i, i + 10);
+      await Promise.all(chunk.map(d => _purgeRecycleBinRecord(d.id, d.data())));
+      count += chunk.length;
+    }
+
+    if (snap.docs.length < PAGE_SIZE) break;
   }
   return count;
 }
