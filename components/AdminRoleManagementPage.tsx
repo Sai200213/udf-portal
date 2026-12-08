@@ -253,7 +253,7 @@ const SYSTEM_ADMIN_PERMISSIONS = [
   { key: Permission.MANAGE_SYSTEM, label: 'System Admin', explanation: 'Manage global configuration, client libraries, and legacy systems.' },
   { key: Permission.MANAGE_FORMS, label: 'Form Builder', explanation: 'Access Onboarding Form builder and Account Update fields selection.' },
   { key: Permission.MANAGE_ROLES, label: 'Role Manager', explanation: 'Configure roles default permissions and field privacy/visibility rules.' },
-  { key: Permission.MANAGE_STAFF, label: 'Staff Accounts Admin', explanation: 'Create, update, suspend, or permanently delete staff accounts.' },
+  { key: Permission.MANAGE_STAFF, label: 'Staff Accounts Admin', explanation: 'View staff accounts, edit profiles, and reassign supervised sites (creating, suspending, resetting passwords, and deleting staff remain SuperAdmin-only).' },
   { key: Permission.MANAGE_WORKFLOWS, label: 'Workflow Configurator', explanation: 'Set approval levels and workflow configurations per module.' },
   { key: Permission.VIEW_AUDIT_LOGS, label: 'View Audit Logs', explanation: 'Allows browsing the portal-wide system audit logs.' },
   { key: Permission.SYSTEM_SYNC_DRIVE_SHEETS, label: 'Google Drive & Sheets Sync', explanation: 'Allows manually triggering Google Drive folder backups and Google Sheets synchronization.' }

@@ -3564,17 +3564,8 @@ export const deleteAssociatedRecords = async (target: string | EmployeeFullConte
         }
     };
 
-    // 1. Leave Requests
-    await deleteMatchingDocs(LEAVE_REQ_COL, ['employeeId', 'uid']);
-
-    // 2. Account Updates
-    await deleteMatchingDocs(ACCOUNT_UPD_COL, ['employeeId', 'uid']);
-
-    // 3. Resignations
-    await deleteMatchingDocs(RESIGNATION_COL, ['employeeId', 'uid']);
-
-    // 4. Disciplinary Actions
-    await deleteMatchingDocs(DISCIPLINARY_COL, ['employeeId', 'targetUserId', 'uid']);
+    // Workflow & disciplinary deletions (leave_requests, account_updates, resignations, disciplinary_actions)
+    // have allow delete: if false in firestore.rules and are purged server-side by permanentDeleteEmployeeServer.
 
     // 5. Leave Balances
     await deleteMatchingDocs(LEAVE_BALANCES_COL, ['employeeId']);
@@ -4097,97 +4088,24 @@ export const bulkSoftDeleteSubmissions = async (ids: string[]) => {
 };
 
 export const bulkPermanentDeleteSubmissions = async (ids: string[]) => {
-    const batch = writeBatch(db);
+    const uniqueIds = Array.from(new Set(ids.filter(Boolean)));
     const results = { success: 0, errors: [] as string[] };
 
-    // 1. Fetch all submission data
-    const chunks: string[][] = [];
-    for (let i = 0; i < ids.length; i += 30) {
-        chunks.push(ids.slice(i, i + 30));
-    }
-
-    const submissions: OnboardingSubmission[] = [];
-    for (const chunk of chunks) {
-        const q = query(collection(db, SUBMISSIONS_COLLECTION), where("__name__", "in", chunk));
-        const snap = await getDocs(q);
-        submissions.push(...snap.docs.map(d => ({ id: d.id, ...d.data() } as OnboardingSubmission)));
-    }
-
-    // 1.5 Fetch existing employee IDs for safety (including portal IDs and sub.id for self-onboarded employees)
-    const candidateEmpDocIds = [...new Set([
-        ...submissions.map(s => s.employeeId).filter(Boolean),
-        ...submissions.map(s => s.id).filter(Boolean)
-    ])] as string[];
-
-    const existingEmployeeIds = new Set<string>();
-    if (candidateEmpDocIds.length > 0) {
-        const empChunks: string[][] = [];
-        for (let i = 0; i < candidateEmpDocIds.length; i += 30) {
-            empChunks.push(candidateEmpDocIds.slice(i, i + 30));
-        }
-        for (const chunk of empChunks) {
-            const q = query(collection(db, EMPLOYEES_COLLECTION), where("__name__", "in", chunk));
-            const snap = await getDocs(q);
-            snap.docs.forEach(d => existingEmployeeIds.add(d.id));
-        }
-    }
-
-    for (const sub of submissions) {
-        try {
-            // 1. Wipe Firebase Storage folder independently
+    // Route through permanentDeleteEmployeeServer so Storage, Drive, Auth, and locked
+    // collections (leave_requests, account_updates, resignations, disciplinary_actions) are purged server-side.
+    for (let i = 0; i < uniqueIds.length; i += 5) {
+        const chunk = uniqueIds.slice(i, i + 5);
+        await Promise.all(chunk.map(async (id) => {
             try {
-                await deleteStorageFolder(`onboarding/${sub.id}`);
-                if (sub.linkedUid) {
-                    await deleteStorageFolder(`onboarding/${sub.linkedUid}`);
-                }
-                if (sub.employeeId) {
-                    await deleteStorageFolder(`employees/${sub.employeeId}`);
-                }
-            } catch (err) {
-                log.error(`Bulk Storage Delete Error for ${sub.id}: `, err);
+                await permanentDeleteEmployee(id, undefined, true);
+                results.success++;
+            } catch (err: any) {
+                results.errors.push(`${id}: ${err.message}`);
             }
-
-            // 2. Delete Employee Doc if exists (checked by employeeId or sub.id)
-            const matchedEmpDocId = (sub.employeeId && existingEmployeeIds.has(sub.employeeId))
-                ? sub.employeeId
-                : (existingEmployeeIds.has(sub.id) ? sub.id : null);
-
-            if (matchedEmpDocId) {
-                const empRef = doc(db, EMPLOYEES_COLLECTION, matchedEmpDocId);
-                batch.delete(empRef);
-                // Cascading delete associated records (Note: this is async and not batchable easily)
-                const targetId = sub.employeeId || matchedEmpDocId;
-                deleteAssociatedRecords(targetId).catch(err => {
-                    log.error(`Bulk Cascade Delete Error for ${targetId}: `, err);
-                });
-            }
-
-            // 3. Delete Submission Doc
-            batch.delete(doc(db, SUBMISSIONS_COLLECTION, sub.id));
-
-            // Accidental SUB-ID records
-            if (isPortalId(sub.id)) {
-                deleteAssociatedRecords(sub.id).catch(err => {
-                    log.error(`Bulk Cascade Delete Error for ${sub.id}: `, err);
-                });
-            }
-
-            results.success++;
-        } catch (err: any) {
-            results.errors.push(`${sub.id}: ${err.message} `);
-        }
+        }));
     }
 
-    await batch.commit();
     return results;
-};
-
-export const deleteWorkflowRequest = async (collectionName: string, id: string) => {
-    await deleteDoc(doc(db, collectionName, id));
-};
-
-export const deleteDisciplinaryAction = async (id: string) => {
-    await deleteDoc(doc(db, DISCIPLINARY_COL, id));
 };
 export const verifyEmployeeLogin = async (employeeId: string, password: string, uid?: string) => {
     try {
@@ -4360,15 +4278,10 @@ export const getEmployeeLookupMap = async (formSections: FormSection[], allowedS
 export const purgeEmployeesCollection = async () => {
     const snap = await getDocs(collection(db, EMPLOYEES_COLLECTION));
 
-    for (let i = 0; i < snap.docs.length; i += 10) {
-        const chunk = snap.docs.slice(i, i + 10);
+    for (let i = 0; i < snap.docs.length; i += 5) {
+        const chunk = snap.docs.slice(i, i + 5);
         await Promise.all(chunk.map(async (docSnap) => {
-            const empId = docSnap.id;
-            // 1. Cascading sweep for EVERY employee (Wipe traces)
-            await deleteAssociatedRecords(empId);
-
-            // 2. Main Doc Delete
-            await deleteDoc(docSnap.ref);
+            await permanentDeleteEmployee(docSnap.id, docSnap.data()?.applicantName, true);
         }));
     }
 

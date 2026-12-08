@@ -13,7 +13,7 @@ import { createStaffUser, deleteStaffUser, setStaffUserStatus, resetStaffUserPas
 import { auth } from '../src/firebase/config';
 import { sendPasswordResetEmail } from 'firebase/auth';
 import { db } from '../src/firebase/config';
-import { collection, getDocs, getCountFromServer, query, where, limit, doc, getDoc, updateDoc, setDoc, deleteDoc, writeBatch, runTransaction } from 'firebase/firestore';
+import { collection, getDocs, getCountFromServer, query, where, limit, doc, getDoc, updateDoc, deleteDoc, writeBatch, runTransaction } from 'firebase/firestore';
 import { SETTINGS_COLLECTION } from '../src/services/adminService';
 import { getSites } from '../src/services/siteService';
 import { moveToRecycleBin } from '../src/services/recycleBinService';
@@ -26,6 +26,7 @@ interface AdminStaffManagementPageProps {
   sites?: Site[];
   setSites?: React.Dispatch<React.SetStateAction<Site[]>>;
   loggedInUserId: string;
+  isSuperAdmin?: boolean;
   onNotify: (msg: string, type?: 'success' | 'error' | 'info' | 'warning') => void;
   logAction?: (actionType: any, targetModule: any, details: string) => void;
   formSections: FormSection[];
@@ -38,10 +39,19 @@ const AdminStaffManagementPage: React.FC<AdminStaffManagementPageProps> = ({
   sites = [] as Site[], 
   setSites, 
   loggedInUserId, 
+  isSuperAdmin: isSuperAdminProp,
   onNotify, 
   logAction, 
   formSections 
 }) => {
+  const currentStaffUser = useMemo(
+    () => staffUsers.find(s => s.id === loggedInUserId),
+    [staffUsers, loggedInUserId]
+  );
+  const canSuperAdmin = isSuperAdminProp ?? (
+    loggedInUserId === 'super-admin' ||
+    currentStaffUser?.roleId === 'role-super-admin'
+  );
   // Modal State for Creating New Staff
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
   const [username, setUsername] = useState('');
@@ -256,6 +266,10 @@ const AdminStaffManagementPage: React.FC<AdminStaffManagementPageProps> = ({
   // Add new staff account
   const handleAddStaff = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!canSuperAdmin) {
+      onNotify("Only SuperAdmins can create staff accounts.", "error");
+      return;
+    }
     if (!username || !email || !password || !name || !roleId) {
       onNotify("Please fill in all required fields", "error");
       return;
@@ -462,6 +476,10 @@ const AdminStaffManagementPage: React.FC<AdminStaffManagementPageProps> = ({
 
   // Toggle Enable/Disable (prompts with site handover/rehire hygiene if sites are attached)
   const toggleStaffStatus = async (id: string) => {
+    if (!canSuperAdmin) {
+      onNotify("Only SuperAdmins can disable or enable staff accounts.", "error");
+      return;
+    }
     if (id === loggedInUserId) {
       onNotify("You cannot disable your own account.", "error");
       return;
@@ -482,6 +500,10 @@ const AdminStaffManagementPage: React.FC<AdminStaffManagementPageProps> = ({
 
   // Direct Password Reset
   const handleResetPasswordDirect = async () => {
+    if (!canSuperAdmin) {
+      onNotify("Only SuperAdmins can reset staff passwords.", "error");
+      return;
+    }
     if (!editingStaff || !newPasswordForReset) return;
     if (!isStrongStaffPassword(newPasswordForReset)) {
       onNotify("Password must be at least 8 characters and include uppercase, lowercase, and a number or symbol", "error");
@@ -490,7 +512,6 @@ const AdminStaffManagementPage: React.FC<AdminStaffManagementPageProps> = ({
     setIsLoading(true);
     try {
       await resetStaffUserPassword(editingStaff.id, newPasswordForReset);
-      await setDoc(doc(db, 'staff_accounts', editingStaff.id), { mustChangePassword: true }, { merge: true }).catch(() => {});
       onNotify("Password reset successfully", "success");
       if (logAction) logAction('PASSWORD_RESET', 'STAFF', `Directly reset password for staff: ${editingStaff.name}`);
       setNewPasswordForReset('');
@@ -604,6 +625,10 @@ const AdminStaffManagementPage: React.FC<AdminStaffManagementPageProps> = ({
 
   // Smart Delete Handler
   const initiateDelete = async (id: string) => {
+    if (!canSuperAdmin) {
+      onNotify("Only SuperAdmins can delete staff accounts.", "error");
+      return;
+    }
     if (id === loggedInUserId) {
       onNotify("You cannot delete your own account while logged in.", "error");
       return;
@@ -652,6 +677,10 @@ const AdminStaffManagementPage: React.FC<AdminStaffManagementPageProps> = ({
   };
 
   const confirmDelete = async (mode: 'just-user' | 'clean-links') => {
+    if (!canSuperAdmin) {
+      onNotify("Only SuperAdmins can delete staff accounts.", "error");
+      return;
+    }
     if (!staffToDelete) return;
 
     const staffObj = staffUsers.find(s => s.id === staffToDelete);
@@ -806,22 +835,24 @@ const AdminStaffManagementPage: React.FC<AdminStaffManagementPageProps> = ({
             Manage staff credentials, operational site assignments, and supervisory handovers.
           </p>
         </div>
-        <Button
-          variant="primary"
-          onClick={() => {
-            setUsername('');
-            setEmail('');
-            setPassword('');
-            setName('');
-            setCreateSelectedSites([]);
-            setCreateSiteSearch('');
-            setIsCreateModalOpen(true);
-          }}
-          className="font-bold flex items-center justify-center gap-2 shadow-xs py-2 px-4 whitespace-nowrap"
-        >
-          <UserPlus size={16} />
-          Create Staff Account
-        </Button>
+        {canSuperAdmin && (
+          <Button
+            variant="primary"
+            onClick={() => {
+              setUsername('');
+              setEmail('');
+              setPassword('');
+              setName('');
+              setCreateSelectedSites([]);
+              setCreateSiteSearch('');
+              setIsCreateModalOpen(true);
+            }}
+            className="font-bold flex items-center justify-center gap-2 shadow-xs py-2 px-4 whitespace-nowrap"
+          >
+            <UserPlus size={16} />
+            Create Staff Account
+          </Button>
+        )}
       </div>
 
       {/* 2. Operational Overview Metrics */}
@@ -1109,29 +1140,33 @@ const AdminStaffManagementPage: React.FC<AdminStaffManagementPageProps> = ({
                           <Mail size={16} />
                         </button>
 
-                        {/* Toggle Status */}
-                        <button
-                          type="button"
-                          onClick={() => toggleStaffStatus(staff.id)}
-                          className={`p-1.5 rounded transition-colors ${
-                            staff.isDisabled
-                              ? 'text-emerald-600 hover:text-emerald-800 hover:bg-emerald-50'
-                              : 'text-amber-600 hover:text-amber-800 hover:bg-amber-50'
-                          }`}
-                          title={staff.isDisabled ? "Enable Account" : "Disable Account"}
-                        >
-                          {staff.isDisabled ? <UserCheck size={16} /> : <UserX size={16} />}
-                        </button>
+                        {canSuperAdmin && (
+                          <>
+                            {/* Toggle Status */}
+                            <button
+                              type="button"
+                              onClick={() => toggleStaffStatus(staff.id)}
+                              className={`p-1.5 rounded transition-colors ${
+                                staff.isDisabled
+                                  ? 'text-emerald-600 hover:text-emerald-800 hover:bg-emerald-50'
+                                  : 'text-amber-600 hover:text-amber-800 hover:bg-amber-50'
+                              }`}
+                              title={staff.isDisabled ? "Enable Account" : "Disable Account"}
+                            >
+                              {staff.isDisabled ? <UserCheck size={16} /> : <UserX size={16} />}
+                            </button>
 
-                        {/* Delete Account */}
-                        <button
-                          type="button"
-                          onClick={() => initiateDelete(staff.id)}
-                          className="p-1.5 rounded text-red-500 hover:text-red-700 hover:bg-red-50 transition-colors"
-                          title="Delete Staff Permanently"
-                        >
-                          <Trash2 size={16} />
-                        </button>
+                            {/* Delete Account */}
+                            <button
+                              type="button"
+                              onClick={() => initiateDelete(staff.id)}
+                              className="p-1.5 rounded text-red-500 hover:text-red-700 hover:bg-red-50 transition-colors"
+                              title="Delete Staff Permanently"
+                            >
+                              <Trash2 size={16} />
+                            </button>
+                          </>
+                        )}
                       </td>
                     </tr>
                   );
@@ -1143,7 +1178,7 @@ const AdminStaffManagementPage: React.FC<AdminStaffManagementPageProps> = ({
       </div>
 
       {/* 4. Create New Staff Account Modal (Pop-up upon clicking Add Staff Account) */}
-      {isCreateModalOpen && (
+      {canSuperAdmin && isCreateModalOpen && (
         <Modal
           isOpen={isCreateModalOpen}
           onClose={() => setIsCreateModalOpen(false)}
@@ -1414,34 +1449,36 @@ const AdminStaffManagementPage: React.FC<AdminStaffManagementPageProps> = ({
               </div>
             </div>
 
-            {/* Direct Password Reset Section */}
-            <div className="bg-gray-50 border border-gray-200 rounded-lg p-3 space-y-2">
-              <div>
-                <p className="text-xs font-bold text-gray-700">Direct Password Reset</p>
-                <p className="text-[11px] text-gray-500">Instantly update the password for this staff member in Firebase Auth.</p>
-              </div>
-              <div className="flex gap-2 items-end">
-                <div className="flex-1">
-                  <Input
-                    label="New Password"
-                    type="password"
-                    showPasswordToggle
-                    value={newPasswordForReset}
-                    onChange={e => setNewPasswordForReset(e.target.value)}
-                    placeholder="Enter new password"
-                  />
+            {/* Direct Password Reset Section (SuperAdmin-only) */}
+            {canSuperAdmin && (
+              <div className="bg-gray-50 border border-gray-200 rounded-lg p-3 space-y-2">
+                <div>
+                  <p className="text-xs font-bold text-gray-700">Direct Password Reset</p>
+                  <p className="text-[11px] text-gray-500">Instantly update the password for this staff member in Firebase Auth.</p>
                 </div>
-                <Button
-                  type="button"
-                  variant="secondary"
-                  onClick={handleResetPasswordDirect}
-                  disabled={isLoading || !newPasswordForReset}
-                  className="h-[38px] text-xs py-1 px-3 font-semibold"
-                >
-                  Reset Password
-                </Button>
+                <div className="flex gap-2 items-end">
+                  <div className="flex-1">
+                    <Input
+                      label="New Password"
+                      type="password"
+                      showPasswordToggle
+                      value={newPasswordForReset}
+                      onChange={e => setNewPasswordForReset(e.target.value)}
+                      placeholder="Enter new password"
+                    />
+                  </div>
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    onClick={handleResetPasswordDirect}
+                    disabled={isLoading || !newPasswordForReset}
+                    className="h-[38px] text-xs py-1 px-3 font-semibold"
+                  >
+                    Reset Password
+                  </Button>
+                </div>
               </div>
-            </div>
+            )}
 
             <div className="pt-3 border-t border-gray-100 flex justify-between items-center text-xs text-gray-400">
               <span className="font-mono">UID: {editingStaff.id}</span>
@@ -1566,7 +1603,7 @@ const AdminStaffManagementPage: React.FC<AdminStaffManagementPageProps> = ({
       )}
 
       {/* 7. Smart Delete Confirmation Modal */}
-      {isConfirmModalOpen && (
+      {canSuperAdmin && isConfirmModalOpen && (
         <Modal
           isOpen={isConfirmModalOpen}
           onClose={() => { setIsConfirmModalOpen(false); setStaffToDelete(null); }}
@@ -1714,7 +1751,7 @@ const AdminStaffManagementPage: React.FC<AdminStaffManagementPageProps> = ({
       )}
 
       {/* 5. Offboarding / Rehire Site Hygiene Modal */}
-      {statusActionStaff && (
+      {canSuperAdmin && statusActionStaff && (
         <Modal
           isOpen={Boolean(statusActionStaff)}
           onClose={() => { if (!isLoading) setStatusActionStaff(null); }}
