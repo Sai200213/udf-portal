@@ -2941,9 +2941,19 @@ const AdminReviewSubmissionsPage: React.FC<AdminReviewSubmissionsPageProps> = ({
                       setIsDriveSyncing(true);
                       try {
                         const { syncDriveFolder } = await import('../src/services/employeeService');
-                        await syncDriveFolder(selectedSubmissionForDetails.id);
-                        setDetailsModalNotice({ type: 'success', message: "Drive backup completed successfully!" });
-                        setSelectedSubmissionForDetails(prev => prev ? { ...prev, driveBackupStatus: 'completed' as any } : null);
+                        const syncRes = await syncDriveFolder(selectedSubmissionForDetails.id);
+                        const totalTxt = typeof syncRes.totalCount === 'number' ? `/${syncRes.totalCount}` : '';
+                        const isFormSynced = syncRes.sheetsStatus === 'form_synced' || syncRes.sheetsStatus === 'sheets_appended' || syncRes.sheetsStatus === 'already_synced';
+                        if (syncRes.success) {
+                          setDetailsModalNotice({ type: 'success', message: `Drive backup completed (${syncRes.count}${totalTxt} file(s) uploaded)!` });
+                        } else {
+                          setDetailsModalNotice({ type: 'error', message: `Drive backup ${syncRes.status || 'incomplete'}: uploaded ${syncRes.count}${totalTxt} file(s).` });
+                        }
+                        setSelectedSubmissionForDetails(prev => prev ? {
+                          ...prev,
+                          driveBackupStatus: (syncRes.status || (syncRes.success ? 'completed' : 'failed')) as any,
+                          ...(isFormSynced ? { googleFormSyncStatus: 'synced' as any } : {})
+                        } : null);
                       } catch (e: any) {
                         setDetailsModalNotice({ type: 'error', message: `Drive Backup Error: ${e.message}` });
                       } finally {
@@ -3304,9 +3314,19 @@ const AdminReviewSubmissionsPage: React.FC<AdminReviewSubmissionsPageProps> = ({
                         onClick={async () => {
                           try {
                             const { syncDriveFolder } = await import('../src/services/employeeService');
-                            await syncDriveFolder(sub.id);
-                            setDetailsModalNotice({ type: 'success', message: "Drive backup completed successfully!" });
-                            setSelectedSubmissionForDetails(prev => prev ? { ...prev, driveBackupStatus: 'completed' as any } : null);
+                            const syncRes = await syncDriveFolder(sub.id);
+                            const totalTxt = typeof syncRes.totalCount === 'number' ? `/${syncRes.totalCount}` : '';
+                            const isFormSynced = syncRes.sheetsStatus === 'form_synced' || syncRes.sheetsStatus === 'sheets_appended' || syncRes.sheetsStatus === 'already_synced';
+                            if (syncRes.success) {
+                              setDetailsModalNotice({ type: 'success', message: `Drive backup completed (${syncRes.count}${totalTxt} file(s) uploaded)!` });
+                            } else {
+                              setDetailsModalNotice({ type: 'error', message: `Drive backup ${syncRes.status || 'incomplete'}: uploaded ${syncRes.count}${totalTxt} file(s).` });
+                            }
+                            setSelectedSubmissionForDetails(prev => prev ? {
+                              ...prev,
+                              driveBackupStatus: (syncRes.status || (syncRes.success ? 'completed' : 'failed')) as any,
+                              ...(isFormSynced ? { googleFormSyncStatus: 'synced' as any } : {})
+                            } : null);
                           } catch (e: any) {
                             setDetailsModalNotice({ type: 'error', message: `Drive Backup Error: ${e.message}` });
                           }

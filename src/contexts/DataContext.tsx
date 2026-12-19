@@ -489,8 +489,10 @@ export const DataProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     }, [submittedForms, staffAssignedSiteIds, isSuperAdmin, hasPermission, sites]);
 
     const refreshGlobalStats = useCallback(async () => {
+        if (!auth.currentUser) return;
         try {
             const { getGlobalStats, getDashboardAnalytics } = await import('../services/employeeService');
+            if (!auth.currentUser) return;
 
             const userRoleObj = roles.find(r => r.id === (user as any)?.roleId);
             const isSuper = (user as any)?.roleId === 'role-super-admin' || user?.id === 'super-admin' || isSuperAdmin;

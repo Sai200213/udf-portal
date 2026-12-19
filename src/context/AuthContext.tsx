@@ -17,6 +17,7 @@ import { auth } from '../firebase/config';
 import { onAuthStateChanged } from 'firebase/auth';
 import { getEmployeeProfile, getAdminProfile, getStaffProfile } from '../services/authService';
 import { resolveEffectivePortalType } from '../utils/portalUtils';
+import { invalidateConfigCache } from '../services/configCache';
 import log from '../utils/logger';
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -130,6 +131,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 const { doc, onSnapshot } = await import('firebase/firestore');
                 if (cancelled) return;
 
+                let lastClaimsSig: string | null = null;
+
                 const handleProfileData = async (data: Record<string, any>) => {
                     // Check if account has been disabled or suspended (UDF-AUD-179)
                     if (data.isDisabled === true || data.status === 'suspended' || data.status === 'inactive' || data.isActive === false) {
@@ -170,14 +173,38 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                         return prev;
                     });
 
-                    // If claims, permissions, or site scopes were updated on server, refresh Firebase Auth JWT token immediately
-                    // so Firestore backend security rules enforce the new claims on the very next database query
-                    if (data.claimsUpdatedAt || data.permissionOverrides !== undefined || data.roleId !== undefined || data.sitesManaged !== undefined) {
+                    // Refresh JWT token and cached role definitions only when claims/role/overrides/sites actually update after mount
+                    const rawTs = data.claimsUpdatedAt;
+                    const claimsTs = rawTs && typeof rawTs.toMillis === 'function'
+                        ? rawTs.toMillis()
+                        : (rawTs?.seconds ?? rawTs ?? '');
+                    const claimsSig = JSON.stringify({
+                        claimsTs,
+                        roleId: data.roleId || '',
+                        ovr: data.permissionOverrides || {},
+                        sites: Array.isArray(data.sitesManaged) ? data.sitesManaged : []
+                    });
+                    const hasChangedSinceMount = lastClaimsSig !== null && claimsSig !== lastClaimsSig;
+                    lastClaimsSig = claimsSig;
+
+                    if (hasChangedSinceMount) {
                         try {
-                            log.log('AuthContext: Detected permissions/claims/sites update, refreshing Firebase Auth JWT token...');
+                            log.log('AuthContext: Detected permissions/claims/sites update, refreshing JWT and role cache...');
                             await auth.currentUser?.getIdToken(true);
-                        } catch (tokenErr) {
+                            invalidateConfigCache('roles');
+                            invalidateConfigCache('staff_accounts');
+                        } catch (tokenErr: any) {
                             log.warn('AuthContext: Could not refresh token on claims change:', tokenErr);
+                            const errCode = String(tokenErr?.code || '');
+                            const errMsg = String(tokenErr?.message || '');
+                            if (errCode === 'auth/user-token-expired' || errCode === 'auth/id-token-revoked' || errMsg.includes('TOKEN_EXPIRED')) {
+                                log.warn('AuthContext: Session token expired/revoked after privilege downgrade. Signing out cleanly.');
+                                try {
+                                    await auth.signOut();
+                                } catch (_) {}
+                                setUser(null);
+                                window.location.href = '/login';
+                            }
                         }
                     }
                 };

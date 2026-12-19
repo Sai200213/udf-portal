@@ -358,6 +358,7 @@ export const loginUser = async (userInput: string, password: string): Promise<Us
         if (!userInput.includes('@')) {
             const portalType = resolveEffectivePortalType() || 'management';
             let foundEmail: string | null = null;
+            let lookupFailed = false;
 
             try {
                 const { httpsCallable } = await import('firebase/functions');
@@ -365,12 +366,21 @@ export const loginUser = async (userInput: string, password: string): Promise<Us
                 const result = await resolveFn({ username: userInput, portalType });
                 foundEmail = result.data.email;
             } catch (err: any) {
-                log.warn('[loginUser] Cloud Function resolveUsernameToEmail failed, falling back to direct email auth.', err?.message || err);
+                lookupFailed = true;
+                log.warn('[loginUser] Cloud Function resolveUsernameToEmail failed.', err?.message || err);
             }
 
-            if (foundEmail) {
-                loginEmail = foundEmail;
+            if (!foundEmail) {
+                const authErr: any = new Error(
+                    lookupFailed
+                        ? 'Unable to verify username right now. Try logging in with your email address.'
+                        : 'Username not found or account is disabled.'
+                );
+                authErr.code = lookupFailed ? 'auth/username-lookup-failed' : 'auth/username-unavailable';
+                throw authErr;
             }
+
+            loginEmail = foundEmail;
         }
 
         const userCredential = await signInWithEmailAndPassword(auth, loginEmail, password);

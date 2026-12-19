@@ -127,6 +127,7 @@ const secureOnCall = (optsOrHandler, maybeHandler) => {
     const isHeavyMem = ['1GiB', '2GiB', '4GiB', '8GiB', '16GiB', '32GiB'].includes(memory);
     return functions.https.onCall({
         cors: ALLOWED_CORS_ORIGINS,
+        invoker: 'public',
         memory,
         cpu: opts.cpu ?? 1,
         concurrency: opts.concurrency ?? (isHeavyMem ? 20 : 80),
@@ -430,14 +431,21 @@ function isRoleAssignedToSiteServer(roleId, siteObj, activeStaffList, rolesMap, 
 
 // Secure server-side password hashing using bcrypt (cost 12)
 exports.hashCandidatePasswordServer = secureOnCall(async (request) => {
-    if (!request.auth || (request.auth.token && (request.auth.token.firebase?.sign_in_provider === 'anonymous' || request.auth.token.provider_id === 'anonymous'))) {
-        throw new functions.https.HttpsError('unauthenticated', 'Must be authenticated with a verified non-anonymous account');
+    if (!request.auth) {
+        throw new functions.https.HttpsError('unauthenticated', 'Must be authenticated to secure password.');
+    }
+    if (request.auth.token && request.auth.token.isDisabled === true) {
+        throw new functions.https.HttpsError('permission-denied', 'Account is disabled.');
     }
     const { password } = request.data || {};
     if (!password || typeof password !== 'string' || password.length < 6 || password.length > 72) {
         throw new functions.https.HttpsError('invalid-argument', 'Password must be between 6 and 72 characters');
     }
-    if (!checkLookupRateLimit(request.auth.uid)) {
+    const db = admin.firestore();
+    const clientIp = resolveClientIp(request);
+    const uidAllowed = checkLookupRateLimit(`hash_uid_${request.auth.uid}`);
+    const ipLimit = await checkDistributedRateLimit(db, `hash_ip_${clientIp}`, 15, 60 * 1000);
+    if (!uidAllowed || !ipLimit.allowed) {
         throw new functions.https.HttpsError('resource-exhausted', 'Too many requests. Please slow down.');
     }
     const hashed = await hashPassword(password);
@@ -2677,8 +2685,11 @@ exports.getSecureDocumentURL = secureOnCall(async (request) => {
         const uid = request.auth.uid;
         const token = request.auth.token || {};
         const verifiedEmail = (token.email_verified === true && token.email) ? token.email.toLowerCase().trim() : '';
+        const isAnonymousCaller = !!(token && (token.firebase?.sign_in_provider === 'anonymous' || token.provider_id === 'anonymous'));
 
-        const authz = await resolveStaffAuthz(db, uid, token, { allowEmployee: true, includeSupervisorSites: true });
+        const authz = isAnonymousCaller
+            ? { isActiveStaff: false, isSuperAdmin: false, isBgvVendor: false, permissions: [], sitesManaged: [] }
+            : await resolveStaffAuthz(db, uid, token, { allowEmployee: true, includeSupervisorSites: true });
         const isAdminOrStaff = authz.isActiveStaff;
         const isSuperAdminCaller = authz.isSuperAdmin ||
             (isAdminOrStaff && (
@@ -2696,7 +2707,7 @@ exports.getSecureDocumentURL = secureOnCall(async (request) => {
 
         let isAuthorized = false;
 
-        if (cleanStoragePath.startsWith('public/')) {
+        if (!isAnonymousCaller && cleanStoragePath.startsWith('public/')) {
             isAuthorized = true;
         } else if (isAdminOrStaff && isSuperAdminCaller) {
             isAuthorized = true;
@@ -2740,7 +2751,7 @@ exports.getSecureDocumentURL = secureOnCall(async (request) => {
                     }
                 }
             }
-        } else if (cleanStoragePath.startsWith('employees/')) {
+        } else if (!isAnonymousCaller && cleanStoragePath.startsWith('employees/')) {
             const pathParts = cleanStoragePath.split('/');
             const employeeIdInPath = pathParts[1];
             if (employeeIdInPath) {
@@ -2806,7 +2817,31 @@ exports.getSecureDocumentURL = secureOnCall(async (request) => {
                     }
                 }
             }
-        } else if (cleanStoragePath.startsWith('users/')) {
+
+            // Fallback strictly inside onboarding/: allow access only if this exact storagePath
+            // is explicitly attached to a draft owned or actively resumed by the caller.
+            if (!isAuthorized) {
+                const [activeDrafts, ownedDrafts] = await Promise.all([
+                    db.collection('draft_submissions').where('activeSessionUid', '==', uid).limit(3).get(),
+                    db.collection('draft_submissions').where('ownerUid', '==', uid).limit(3).get()
+                ]);
+                const allCandidateDrafts = [...activeDrafts.docs, ...ownedDrafts.docs];
+                for (const draftSnap of allCandidateDrafts) {
+                    const draftData = (draftSnap.data() || {}).data || {};
+                    const hasMatchingPath = Object.values(draftData).some((val) => {
+                        if (typeof val === 'string') return val === cleanStoragePath;
+                        if (val && typeof val === 'object' && typeof val.storagePath === 'string') {
+                            return val.storagePath === cleanStoragePath;
+                        }
+                        return false;
+                    });
+                    if (hasMatchingPath) {
+                        isAuthorized = true;
+                        break;
+                    }
+                }
+            }
+        } else if (!isAnonymousCaller && cleanStoragePath.startsWith('users/')) {
             const pathParts = cleanStoragePath.split('/');
             const portalUserId = pathParts[1];
             if (portalUserId) {
@@ -3234,7 +3269,10 @@ exports.deleteStoragePath = secureOnCall(async (request) => {
     const uid = request.auth.uid;
     const token = request.auth.token || {};
     const db = admin.firestore();
-    const authz = await resolveStaffAuthz(db, uid, token, { allowEmployee: true, includeSupervisorSites: true });
+    const isAnonymousCaller = token.firebase?.sign_in_provider === 'anonymous' || token.provider_id === 'anonymous';
+    const authz = isAnonymousCaller
+        ? { isSuperAdmin: false, isActiveStaff: false, permissions: [], sitesManaged: [] }
+        : await resolveStaffAuthz(db, uid, token, { allowEmployee: true, includeSupervisorSites: true });
     await assertPortalWritable(db, authz.isSuperAdmin);
 
     const getDocSites = (d = {}) => Array.from(new Set([
@@ -5180,16 +5218,7 @@ exports.refreshAdminClaims = secureOnCall(async (request) => {
         }
         const res = await computeAndApplyUserClaims(targetUid);
         // Revoke refresh tokens whenever privileges are revoked, disabled, or downgraded (UDF-AUD-334)
-        const priorPerms = Array.isArray(priorClaims.permissions) ? priorClaims.permissions : [];
-        const newPerms = Array.isArray(res.permissions) ? res.permissions : [];
-        const wasDowngraded = Boolean(
-            res.isDisabled ||
-            !res.isAdmin ||
-            (priorClaims.isSuperAdmin && !res.isSuperAdmin) ||
-            (priorClaims.isAdmin && !res.isAdmin) ||
-            priorPerms.some(p => !newPerms.includes(p))
-        );
-        if (wasDowngraded) {
+        if (hasStaffAccessDowngraded({ priorClaims, newClaimsRes: res })) {
             await admin.auth().revokeRefreshTokens(targetUid).catch(() => { });
         }
         await db.collection('staff_accounts').doc(targetUid).set({ claimsUpdatedAt: admin.firestore.FieldValue.serverTimestamp() }, { merge: true });
@@ -5265,6 +5294,66 @@ exports.onRoleWritten = onDocumentWritten("roles/{roleId}", async (event) => {
 });
 
 /**
+ * Determines whether a staff, role, or claims update revoked, disabled, or downgraded access.
+ * Pure additions (granting overrides, adding sites, or expanding role permissions) return false
+ * so active staff are not kicked out of their current session.
+ */
+function hasStaffAccessDowngraded({
+    priorClaims = null,
+    newClaimsRes = null,
+    beforeData = null,
+    afterData = null,
+    beforeRoleData = null,
+    afterRoleData = null
+} = {}) {
+    if (!afterData && beforeData) return true;
+    if (afterData && (afterData.isDisabled === true || afterData.isActive === false)) return true;
+
+    if (newClaimsRes) {
+        if (newClaimsRes.isDisabled || !newClaimsRes.isAdmin) return true;
+        if (priorClaims) {
+            if ((priorClaims.isSuperAdmin && !newClaimsRes.isSuperAdmin) || (priorClaims.isAdmin && !newClaimsRes.isAdmin)) {
+                return true;
+            }
+            const priorPerms = Array.isArray(priorClaims.permissions) ? priorClaims.permissions : [];
+            const newPerms = Array.isArray(newClaimsRes.permissions) ? newClaimsRes.permissions : [];
+            if (priorPerms.some(p => !newPerms.includes(p))) return true;
+
+            const priorSites = Array.isArray(priorClaims.sitesManaged) ? priorClaims.sitesManaged : [];
+            const newSites = Array.isArray(newClaimsRes.sitesManaged) ? newClaimsRes.sitesManaged : [];
+            if (priorSites.some(s => !newSites.includes(s))) return true;
+        }
+    }
+
+    if (beforeData && afterData) {
+        const beforeSites = Array.isArray(beforeData.sitesManaged) ? beforeData.sitesManaged.filter(Boolean) : [];
+        const afterSites = Array.isArray(afterData.sitesManaged) ? afterData.sitesManaged.filter(Boolean) : [];
+        if (beforeSites.some(s => !afterSites.includes(s))) return true;
+
+        const beforeOvr = beforeData.permissionOverrides && typeof beforeData.permissionOverrides === 'object' ? beforeData.permissionOverrides : {};
+        const afterOvr = afterData.permissionOverrides && typeof afterData.permissionOverrides === 'object' ? afterData.permissionOverrides : {};
+        for (const key of Object.keys(beforeOvr)) {
+            if (beforeOvr[key] === true && afterOvr[key] !== true) return true;
+        }
+        for (const key of Object.keys(afterOvr)) {
+            if (afterOvr[key] === false && beforeOvr[key] !== false) return true;
+        }
+
+        if (beforeData.roleId !== afterData.roleId) {
+            if (SUPER_ADMIN_ROLE_IDS.has(beforeData.roleId) && !SUPER_ADMIN_ROLE_IDS.has(afterData.roleId)) {
+                return true;
+            }
+            if (!afterRoleData || afterRoleData.isDisabled === true) return true;
+            const bRolePerms = Array.isArray(beforeRoleData?.permissions) ? beforeRoleData.permissions : [];
+            const aRolePerms = Array.isArray(afterRoleData?.permissions) ? afterRoleData.permissions : [];
+            if (bRolePerms.some(p => !aRolePerms.includes(p))) return true;
+        }
+    }
+
+    return false;
+}
+
+/**
  * handleStaffOrUserWritten
  * Helper to recompute custom claims whenever staff_accounts, users, or staff document is updated.
  */
@@ -5304,14 +5393,27 @@ async function handleStaffOrUserWritten(event, collectionName) {
                     console.log(`[TRIGGER: handleStaffOrUserWritten] Cleared claims & revoked tokens for deleted doc ${collectionName}/${authUid}`);
                 }
             } else {
-                await computeAndApplyUserClaims(authUid, staffId, afterData);
-                const nowDisabled = afterData?.isDisabled === true || afterData?.isActive === false;
-                const roleChanged = Boolean(beforeData && afterData && (
-                    beforeData.roleId !== afterData.roleId ||
-                    JSON.stringify(beforeData.permissionOverrides || {}) !== JSON.stringify(afterData.permissionOverrides || {}) ||
-                    JSON.stringify(beforeData.sitesManaged || []) !== JSON.stringify(afterData.sitesManaged || [])
-                ));
-                if (nowDisabled || roleChanged) {
+                const priorClaims = (authUser && authUser.customClaims) || null;
+                const claimsRes = await computeAndApplyUserClaims(authUid, staffId, afterData);
+                let beforeRoleData = null;
+                let afterRoleData = null;
+                if (beforeData && afterData && beforeData.roleId !== afterData.roleId) {
+                    const db = admin.firestore();
+                    const [bSnap, aSnap] = await Promise.all([
+                        beforeData.roleId && beforeData.roleId !== 'none' ? db.collection('roles').doc(beforeData.roleId).get() : Promise.resolve(null),
+                        afterData.roleId && afterData.roleId !== 'none' ? db.collection('roles').doc(afterData.roleId).get() : Promise.resolve(null)
+                    ]);
+                    beforeRoleData = bSnap && bSnap.exists ? bSnap.data() : null;
+                    afterRoleData = aSnap && aSnap.exists ? aSnap.data() : null;
+                }
+                if (hasStaffAccessDowngraded({
+                    priorClaims,
+                    newClaimsRes: claimsRes,
+                    beforeData,
+                    afterData,
+                    beforeRoleData,
+                    afterRoleData
+                })) {
                     await admin.auth().revokeRefreshTokens(authUid).catch(() => { });
                 }
                 await event.data.after.ref.update({
@@ -8215,10 +8317,21 @@ async function syncRecordToDriveAndSheetsCore(recordId, explicitType) {
             }
         }
 
-        // 4. Update document in Firestore with Drive URLs
+        // 4. Update document in Firestore with Drive URLs and honest backup status
+        const totalExpected = storagePaths.length;
+        const computedDriveStatus = totalExpected === 0
+            ? 'completed'
+            : (uploadedCount === totalExpected
+                ? 'completed'
+                : (uploadedCount > 0 ? 'partial' : 'failed'));
         const updatePayload = {
-            driveBackupStatus: 'completed',
+            driveBackupStatus: computedDriveStatus,
             driveBackupAt: new Date().toISOString(),
+            driveBackupUploadedCount: uploadedCount,
+            driveBackupTotalCount: totalExpected,
+            ...(computedDriveStatus === 'completed'
+                ? { driveBackupError: admin.firestore.FieldValue.delete() }
+                : { driveBackupError: `Uploaded ${uploadedCount} of ${totalExpected} file(s) to Google Drive.` }),
             ...(folderUrl ? { driveFolderUrl: folderUrl } : {})
         };
         if (isEmployee) {
@@ -8250,8 +8363,10 @@ async function syncRecordToDriveAndSheetsCore(recordId, explicitType) {
         }
 
         return {
-            success: true,
+            success: computedDriveStatus === 'completed',
+            status: computedDriveStatus,
             count: uploadedCount,
+            totalCount: totalExpected,
             folderUrl,
             driveUrls: uploadedDriveUrls,
             sheetsStatus: sheetsSyncStatus
@@ -8645,7 +8760,73 @@ exports.getDraftSubmissionSecure = secureOnCall(async (request) => {
             throw new functions.https.HttpsError('permission-denied', 'This Google draft belongs to a different account.');
         }
     }
+    if (!draftData.isGoogleDraft && draftData.activeSessionUid !== request.auth.uid) {
+        await docSnap.ref.set({
+            activeSessionUid: request.auth.uid,
+            lastResumedAt: new Date().toISOString()
+        }, { merge: true });
+        draftData.activeSessionUid = request.auth.uid;
+    }
     return { id: docSnap.id, data: draftData };
+});
+
+// Securely transfers ownership of an anonymous Guest draft to an existing Google account
+// after mid-form Link Google switches sessions via signInWithCredential.
+exports.claimGuestDraftForGoogleServer = secureOnCall(async (request) => {
+    if (!request.auth) {
+        throw new functions.https.HttpsError('unauthenticated', 'Must be authenticated with Google to claim a draft.');
+    }
+    const token = request.auth.token || {};
+    const isAnonCaller = token.firebase?.sign_in_provider === 'anonymous' || token.provider_id === 'anonymous';
+    if (isAnonCaller) {
+        throw new functions.https.HttpsError('permission-denied', 'A verified Google session is required to claim a Guest draft.');
+    }
+    if (token.isDisabled === true) {
+        throw new functions.https.HttpsError('permission-denied', 'Account is disabled.');
+    }
+
+    const { draftId, anonIdToken } = request.data || {};
+    if (!draftId || typeof draftId !== 'string' || !anonIdToken || typeof anonIdToken !== 'string') {
+        throw new functions.https.HttpsError('invalid-argument', 'draftId and anonIdToken are required.');
+    }
+
+    let anonDecoded;
+    try {
+        anonDecoded = await admin.auth().verifyIdToken(anonIdToken);
+    } catch (verifyErr) {
+        throw new functions.https.HttpsError('permission-denied', 'Previous Guest session could not be verified.');
+    }
+    const anonUid = anonDecoded.uid;
+    const isVerifiedAnonSource = anonDecoded.firebase?.sign_in_provider === 'anonymous';
+    if (!anonUid || !isVerifiedAnonSource) {
+        throw new functions.https.HttpsError('permission-denied', 'Only anonymous Guest drafts can be claimed.');
+    }
+
+    const db = admin.firestore();
+    const cleanDraftId = draftId.trim();
+    const draftRef = db.collection('draft_submissions').doc(cleanDraftId);
+    const draftSnap = await draftRef.get();
+    if (!draftSnap.exists) {
+        return { claimed: false, reason: 'not-found' };
+    }
+    const draftData = draftSnap.data() || {};
+    if (draftData.isGoogleDraft === true && draftData.ownerUid && draftData.ownerUid !== request.auth.uid) {
+        throw new functions.https.HttpsError('permission-denied', 'This draft is already linked to a different Google account.');
+    }
+    if (draftData.ownerUid !== anonUid && draftData.activeSessionUid !== anonUid) {
+        throw new functions.https.HttpsError('permission-denied', 'This Guest draft does not belong to the previous session.');
+    }
+
+    const verifiedEmail = (token.email_verified === true && token.email) ? token.email.toLowerCase().trim() : (token.email || null);
+    await draftRef.set({
+        ownerUid: request.auth.uid,
+        activeSessionUid: request.auth.uid,
+        ownerEmail: verifiedEmail,
+        isGoogleDraft: true,
+        lastUpdated: new Date().toISOString()
+    }, { merge: true });
+
+    return { claimed: true, id: cleanDraftId };
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -9199,6 +9380,7 @@ Object.assign(exports, require('./modules/extendedHandlers')({
     resolveStaffAuthz,
     assertPortalWritable,
     computeAndApplyUserClaims,
+    hasStaffAccessDowngraded,
     resolveEmployeeDocAdmin,
     resolveSubmissionDocAdmin,
     resolveLeaveBalanceKey,

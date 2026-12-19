@@ -471,7 +471,11 @@ const AdminMasterEmployeeListPage: React.FC<AdminMasterEmployeeListPageProps> = 
   const [companyStats, setCompanyStats] = useState({ total: 0, googleAuth: 0, manualAuth: 0, pending: 0 });
 
   React.useEffect(() => {
-    getEmployeeStatsCounts(hasViewScopeAll ? undefined : (effectiveAllowedSiteIds || [])).then(counts => {
+    if (!hasViewScopeAll && (!effectiveAllowedSiteIds || effectiveAllowedSiteIds.length === 0)) {
+      setCompanyStats({ total: 0, googleAuth: 0, manualAuth: 0, pending: 0 });
+      return;
+    }
+    getEmployeeStatsCounts(hasViewScopeAll ? undefined : effectiveAllowedSiteIds).then(counts => {
       setCompanyStats(counts);
     }).catch(() => { });
   }, [hasViewScopeAll, effectiveAllowedSiteIds]);

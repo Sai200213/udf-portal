@@ -202,7 +202,7 @@ export const googleSignInForOnboarding = async () => {
  * When the user is already signed in anonymously, linking preserves their existing UID!
  * This ensures the draft in Firestore remains 100% owned by the same UID with zero permission errors.
  */
-export const googleLinkForOnboarding = async (): Promise<{ user: any; wasLinked: boolean }> => {
+export const googleLinkForOnboarding = async (): Promise<{ user: any; wasLinked: boolean; prevAnonIdToken?: string }> => {
     const { linkWithPopup, signInWithPopup, GoogleAuthProvider } = await import('firebase/auth');
 
     if (Capacitor.isNativePlatform()) {
@@ -222,8 +222,9 @@ export const googleLinkForOnboarding = async (): Promise<{ user: any; wasLinked:
                 return { user: linked.user, wasLinked: true };
             } catch (linkError: any) {
                 if (linkError?.code === 'auth/credential-already-in-use') {
+                    const prevAnonIdToken = await currentUser.getIdToken().catch(() => undefined);
                     const signedIn = await signInWithCredential(auth, credential);
-                    return { user: signedIn.user, wasLinked: false };
+                    return { user: signedIn.user, wasLinked: false, prevAnonIdToken };
                 }
                 throw linkError;
             }
@@ -242,6 +243,13 @@ export const googleLinkForOnboarding = async (): Promise<{ user: any; wasLinked:
             return { user: result.user, wasLinked: true };
         } catch (linkError: any) {
             if (linkError?.code === 'auth/credential-already-in-use') {
+                // Reuse the credential from the first popup instead of opening a blocked second popup
+                const credential = GoogleAuthProvider.credentialFromError(linkError);
+                if (credential) {
+                    const prevAnonIdToken = await currentUser.getIdToken().catch(() => undefined);
+                    const result = await signInWithCredential(auth, credential);
+                    return { user: result.user, wasLinked: false, prevAnonIdToken };
+                }
                 const result = await signInWithPopup(auth, provider);
                 return { user: result.user, wasLinked: false };
             }

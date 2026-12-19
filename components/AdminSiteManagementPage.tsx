@@ -50,6 +50,7 @@ const AdminSiteManagementPage: React.FC<AdminSiteManagementPageProps> = ({ sites
   const [viewingSite, setViewingSite] = useState<Site | null>(null);
   const [siteToDelete, setSiteToDelete] = useState<Site | null>(null);
   const [isDeletingSite, setIsDeletingSite] = useState(false);
+  const [isSavingSite, setIsSavingSite] = useState(false);
 
   const [siteName, setSiteName] = useState('');
   const [location, setLocation] = useState('');
@@ -77,29 +78,39 @@ const AdminSiteManagementPage: React.FC<AdminSiteManagementPageProps> = ({ sites
   const hasEditInfoPerm = hasManagePerm ||
     (!userRole?.isDisabled && Boolean(userRole?.permissions?.includes(Permission.SITES_EDIT_INFO)));
 
-  // Fetch headcounts on load
+  // Fetch headcounts strictly for visible/authorized sites so site-scoped staff never query unmanaged sites (no 403s)
   React.useEffect(() => {
     const fetchHeadcounts = async () => {
       try {
+        const visibleSites = sites
+          .filter(site => isSuperAdmin || site.status === 'Active')
+          .filter(site => isSuperAdmin || hasManagePerm || (Array.isArray(allowedSiteIds) && allowedSiteIds.includes(site.id)));
+        if (visibleSites.length === 0) {
+          setHeadcounts({});
+          return;
+        }
         const { defaultFormSections } = await import('../src/constants/defaults');
-        // We pass sites and defaultFormSections (as we don't have formSections prop here, 
-        // but normally we should pass it from parent. However, for headcounts we just need the field ID)
-        const counts = await getSiteHeadcounts(sites, defaultFormSections);
+        const counts = await getSiteHeadcounts(visibleSites, defaultFormSections);
         setHeadcounts(counts);
       } catch (err) {
         console.error("Error fetching headcounts:", err);
       }
     };
     if (sites.length > 0) fetchHeadcounts();
-  }, [sites]);
+  }, [sites, isSuperAdmin, hasManagePerm, allowedSiteIds]);
 
-  // Fetch employees for a specific site when viewing
+  // Fetch employees for a specific site strictly by unique site ID when viewing
   React.useEffect(() => {
     const fetchEmployeesMap = async () => {
       if (!viewingSite || !isViewModalOpen) return;
+      const canScopeAll = Boolean(isSuperAdmin) || hasManagePerm || Boolean(userRole?.permissions?.includes(Permission.EMPLOYEES_VIEW_SCOPE_ALL));
+      if (!canScopeAll && (!Array.isArray(allowedSiteIds) || !allowedSiteIds.includes(viewingSite.id))) {
+        setSiteEmployees([]);
+        return;
+      }
       setIsEmployeesLoading(true);
       try {
-        let result = await getPaginatedEmployees(
+        const result = await getPaginatedEmployees(
           'ACTIVE',
           100,
           undefined,
@@ -107,21 +118,8 @@ const AdminSiteManagementPage: React.FC<AdminSiteManagementPageProps> = ({ sites
           viewingSite.id,
           undefined,
           undefined,
-          'ALL'
+          canScopeAll ? 'ALL' : (allowedSiteIds || [])
         );
-        // Fallback: If no records matched by site ID, also check by site name
-        if (!result.employees || result.employees.length === 0) {
-          result = await getPaginatedEmployees(
-            'ACTIVE',
-            100,
-            undefined,
-            'siteName',
-            viewingSite.name,
-            undefined,
-            undefined,
-            'ALL'
-          );
-        }
         setSiteEmployees(result.employees || []);
       } catch (err) {
         console.error("Error fetching site employees:", err);
@@ -130,7 +128,7 @@ const AdminSiteManagementPage: React.FC<AdminSiteManagementPageProps> = ({ sites
       }
     };
     fetchEmployeesMap();
-  }, [viewingSite, isViewModalOpen]);
+  }, [viewingSite, isViewModalOpen, isSuperAdmin, hasManagePerm, userRole, allowedSiteIds]);
 
   // Self-healing / reconciliation: If any site has a stale supervisor ID, auto-reconcile it to the active staff user
   React.useEffect(() => {
@@ -395,7 +393,7 @@ const AdminSiteManagementPage: React.FC<AdminSiteManagementPageProps> = ({ sites
 
   const handleAddSite = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!hasManagePerm) return;
+    if (!hasManagePerm || isSavingSite) return;
     if (!siteName.trim() || !location.trim()) {
       onNotify("Site Name and Location are required", "error");
       return;
@@ -413,17 +411,26 @@ const AdminSiteManagementPage: React.FC<AdminSiteManagementPageProps> = ({ sites
       createdAt: new Date().toISOString(),
     };
 
-    const { getSites } = await import('../src/services/siteService');
-    const allCurrentSites = await getSites();
-    const baseSites = allCurrentSites.length > 0 ? allCurrentSites : sites;
-    const updatedSites = [...baseSites, newSite];
-    setSites(updatedSites);
-    saveAllSites(updatedSites).catch(err => console.error("Failed to save sites:", err));
+    setIsSavingSite(true);
+    try {
+      const { getSites } = await import('../src/services/siteService');
+      const allCurrentSites = await getSites();
+      const baseSites = allCurrentSites.length > 0 ? allCurrentSites : sites;
+      const updatedSites = [...baseSites, newSite];
+      await saveAllSites(updatedSites);
+      setSites(updatedSites);
 
-    if (logAction) logAction('CREATE', 'SITES', `Created new site: ${newSite.name}`);
-    onNotify(`Site "${newSite.name}" added successfully.`);
-    resetForm();
-    setIsAddModalOpen(false);
+      if (logAction) logAction('CREATE', 'SITES', `Created new site: ${newSite.name}`);
+      onNotify(`Site "${newSite.name}" added successfully.`);
+      resetForm();
+      setIsAddModalOpen(false);
+    } catch (err: any) {
+      console.error("Failed to save sites:", err);
+      const msg = err?.message || err?.details || "Failed to save site configuration.";
+      onNotify(msg.replace(/^Error:\s*/i, ''), "error");
+    } finally {
+      setIsSavingSite(false);
+    }
   };
 
   const resetForm = () => {
@@ -436,37 +443,32 @@ const AdminSiteManagementPage: React.FC<AdminSiteManagementPageProps> = ({ sites
   };
 
   const handleSaveEdit = async () => {
-    if (editingSite && hasEditInfoPerm) {
-      if (!hasManagePerm && !(Array.isArray(allowedSiteIds) && allowedSiteIds.includes(editingSite.id))) {
-        onNotify("You are not authorized to edit this site.", "error");
-        return;
-      }
+    if (!editingSite || !hasEditInfoPerm || isSavingSite) return;
+    if (!hasManagePerm && !(Array.isArray(allowedSiteIds) && allowedSiteIds.includes(editingSite.id))) {
+      onNotify("You are not authorized to edit this site.", "error");
+      return;
+    }
 
+    setIsSavingSite(true);
+    try {
       if (!hasManagePerm) {
         // SITES_EDIT_INFO routes through updateSiteInfoServer so branch ownership and allowlisted fields are enforced server-side (UDF-AUD-494)
-        try {
-          const updatedSite = await updateSiteDetails(editingSite.id, {
-            name: editingSite.name,
-            location: editingSite.location,
-            allowedDesignations: editingSite.allowedDesignations,
-            subUnits: editingSite.subUnits
-          });
-          setSites(prev => prev.map(s => s.id === updatedSite.id ? updatedSite : s));
-          onNotify("Site details updated.");
-          setIsEditModalOpen(false);
-          setEditingSite(null);
-        } catch (err: any) {
-          console.error("Failed to update site details:", err);
-          const msg = err?.message || err?.details || "Failed to update site details.";
-          onNotify(msg.replace(/^Error:\s*/i, ''), "error");
-        }
+        const updatedSite = await updateSiteDetails(editingSite.id, {
+          name: editingSite.name,
+          location: editingSite.location,
+          allowedDesignations: editingSite.allowedDesignations,
+          subUnits: editingSite.subUnits
+        });
+        setSites(prev => prev.map(s => s.id === updatedSite.id ? updatedSite : s));
+        onNotify("Site details updated.");
+        setIsEditModalOpen(false);
+        setEditingSite(null);
         return;
       }
 
       const { getSites } = await import('../src/services/siteService');
       const allCurrentSites = await getSites();
       const baseSites = allCurrentSites.length > 0 ? allCurrentSites : sites;
-      const existingSite = baseSites.find(s => s.id === editingSite.id);
 
       const existingIds = Array.isArray(editingSite.supervisorIds) ? editingSite.supervisorIds.filter(Boolean) : [];
       const mergedSupervisorIds = editingSite.supervisorId
@@ -478,13 +480,19 @@ const AdminSiteManagementPage: React.FC<AdminSiteManagementPageProps> = ({ sites
       };
 
       const updatedSites = baseSites.map(s => s.id === editingSite.id ? siteToSave : s);
+      await saveAllSites(updatedSites);
       setSites(updatedSites);
-      saveAllSites(updatedSites).catch(err => console.error("Failed to save sites:", err));
 
       if (logAction) logAction('UPDATE', 'SITES', `Updated details for site: ${siteToSave.name}`);
       onNotify("Site details updated.");
       setIsEditModalOpen(false);
       setEditingSite(null);
+    } catch (err: any) {
+      console.error("Failed to save sites:", err);
+      const msg = err?.message || err?.details || "Failed to update site details.";
+      onNotify(msg.replace(/^Error:\s*/i, ''), "error");
+    } finally {
+      setIsSavingSite(false);
     }
   };
 
@@ -555,27 +563,38 @@ const AdminSiteManagementPage: React.FC<AdminSiteManagementPageProps> = ({ sites
     }
   };
 
-  const toggleSiteStatus = (id: string) => {
-    if (!hasManagePerm) return;
-    const updatedSites = sites.map(s => {
-      if (s.id === id) {
-        const newStatus = s.status === 'Active' ? 'Inactive' : 'Active';
+  const toggleSiteStatus = async (id: string) => {
+    if (!hasManagePerm || isSavingSite) return;
+    setIsSavingSite(true);
+    try {
+      const { getSites } = await import('../src/services/siteService');
+      const allCurrentSites = await getSites();
+      const baseSites = allCurrentSites.length > 0 ? allCurrentSites : sites;
+      const targetSite = baseSites.find(s => s.id === id);
+      if (!targetSite) return;
 
+      const targetStatus: 'Active' | 'Inactive' = targetSite.status === 'Active' ? 'Inactive' : 'Active';
+      const updatedSites = baseSites.map(s => {
+        if (s.id !== id) return s;
         // CASCADING DEACTIVATION: If parent goes inactive, all sub-units go inactive
-        let updatedSubUnits = s.subUnits;
-        if (newStatus === 'Inactive' && s.subUnits) {
-          updatedSubUnits = s.subUnits.map(u => ({ ...u, status: 'Inactive' as const }));
-        }
+        const updatedSubUnits = targetStatus === 'Inactive' && s.subUnits
+          ? s.subUnits.map(u => ({ ...u, status: 'Inactive' as const }))
+          : s.subUnits;
+        return { ...s, status: targetStatus, subUnits: updatedSubUnits };
+      });
 
-        onNotify(`Site "${s.name}" is now ${newStatus}${newStatus === 'Inactive' ? ' (all sub-units also deactivated)' : ''}.`, 'info');
-        if (logAction) logAction('STATUS_CHANGE', 'SITES', `Changed status of ${s.name} to ${newStatus}`);
-        return { ...s, status: newStatus, subUnits: updatedSubUnits };
-      }
-      return s;
-    });
+      await saveAllSites(updatedSites);
+      setSites(updatedSites);
 
-    setSites(updatedSites);
-    saveAllSites(updatedSites).catch(err => console.error("Failed to save sites:", err));
+      onNotify(`Site "${targetSite.name}" is now ${targetStatus}${targetStatus === 'Inactive' ? ' (all sub-units also deactivated)' : ''}.`, 'info');
+      if (logAction) logAction('STATUS_CHANGE', 'SITES', `Changed status of ${targetSite.name} to ${targetStatus}`);
+    } catch (err: any) {
+      console.error("Failed to save sites:", err);
+      const msg = err?.message || err?.details || "Failed to update site status.";
+      onNotify(msg.replace(/^Error:\s*/i, ''), "error");
+    } finally {
+      setIsSavingSite(false);
+    }
   };
   const uStatusClass = (status?: string) => {
     if (status === 'Inactive') return 'bg-gray-100 text-gray-400 border-gray-200';
@@ -998,8 +1017,10 @@ const AdminSiteManagementPage: React.FC<AdminSiteManagementPageProps> = ({ sites
             </div>
 
             <div className="pt-4 flex justify-end space-x-2">
-              <Button variant="secondary" onClick={() => setIsAddModalOpen(false)}>Cancel</Button>
-              <Button type="submit" variant="primary">Create Site</Button>
+              <Button variant="secondary" onClick={() => setIsAddModalOpen(false)} disabled={isSavingSite}>Cancel</Button>
+              <Button type="submit" variant="primary" disabled={isSavingSite}>
+                {isSavingSite ? 'Creating...' : 'Create Site'}
+              </Button>
             </div>
           </form>
         </Modal>
@@ -1261,8 +1282,10 @@ const AdminSiteManagementPage: React.FC<AdminSiteManagementPageProps> = ({ sites
             </div>
 
             <div className="pt-4 flex justify-end space-x-2">
-              <Button variant="secondary" onClick={() => setIsEditModalOpen(false)}>Cancel</Button>
-              <Button variant="primary" onClick={handleSaveEdit}>Save Changes</Button>
+              <Button variant="secondary" onClick={() => setIsEditModalOpen(false)} disabled={isSavingSite}>Cancel</Button>
+              <Button variant="primary" onClick={handleSaveEdit} disabled={isSavingSite}>
+                {isSavingSite ? 'Saving...' : 'Save Changes'}
+              </Button>
             </div>
           </div>
         </Modal>

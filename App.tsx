@@ -67,14 +67,15 @@ import { FirestoreEmployee } from './types';
 import {
   seedInitialData,
   subscribeToRoles, updateRoles,
-  subscribeToSites, updateSites,
+  subscribeToSites,
   subscribeToWorkflows, updateWorkflows,
   subscribeToPortalConfig, updatePortalConfig,
   subscribeToFormSections, updateFormSections,
   subscribeToEditableFields, updateEditableFields,
   subscribeToLeavePolicy, updateLeavePolicy,
-  subscribeToStaffUsers, updateStaffUsers
+  subscribeToStaffUsers
 } from './src/services/adminService';
+import { setCachedConfig } from './src/services/configCache';
 import {
   submitLeaveRequest, updateLeaveRequest,
   submitAccountUpdateRequest, updateAccountUpdateRequest,
@@ -389,6 +390,10 @@ const App: React.FC = () => {
   // useEffect dep array would cause infinite re-subscriptions and ERR_INSUFFICIENT_RESOURCES)
   const rolesRef = useRef<any[]>(roles);
   useEffect(() => { rolesRef.current = roles; }, [roles]);
+  const sitesRef = useRef<Site[]>(sites);
+  useEffect(() => { sitesRef.current = sites; }, [sites]);
+  const staffUsersRef = useRef<StaffUser[]>(staffUsers);
+  useEffect(() => { staffUsersRef.current = staffUsers; }, [staffUsers]);
 
   // Get notifications from NotificationContext
   const {
@@ -523,10 +528,12 @@ const App: React.FC = () => {
     const updated = typeof newRoles === 'function' ? newRoles(roles) : newRoles;
     await updateRoles(updated);
   };
-  const handleUpdateSites = async (newSites: Site[] | ((prev: Site[]) => Site[])) => {
-    const updated = typeof newSites === 'function' ? newSites(sites) : newSites;
-    await updateSites(updated);
-  };
+  const handleSyncSitesState = useCallback((newSites: Site[] | ((prev: Site[]) => Site[])) => {
+    const updated = typeof newSites === 'function' ? newSites(sitesRef.current) : newSites;
+    sitesRef.current = updated;
+    setSites(updated);
+    setCachedConfig('sites', updated, false);
+  }, [setSites]);
   const handleUpdateWorkflows = async (newConfigs: WorkflowConfig[] | ((prev: WorkflowConfig[]) => WorkflowConfig[])) => {
     const updated = typeof newConfigs === 'function' ? newConfigs(workflowConfigs) : newConfigs;
     await updateWorkflows(updated);
@@ -539,10 +546,12 @@ const App: React.FC = () => {
     const updated = typeof newIds === 'function' ? newIds(editableFieldIds) : newIds;
     await updateEditableFields(updated);
   };
-  const handleUpdateStaffUsers = async (newStaff: StaffUser[] | ((prev: StaffUser[]) => StaffUser[])) => {
-    const updated = typeof newStaff === 'function' ? newStaff(staffUsers) : newStaff;
-    await updateStaffUsers(updated);
-  };
+  const handleSyncStaffUsersState = useCallback((newStaff: StaffUser[] | ((prev: StaffUser[]) => StaffUser[])) => {
+    const updated = typeof newStaff === 'function' ? newStaff(staffUsersRef.current) : newStaff;
+    staffUsersRef.current = updated;
+    setStaffUsers(updated);
+    setCachedConfig('staff_accounts', updated, false);
+  }, [setStaffUsers]);
   const handleUpdateLeavePolicy = async (newPol: LeavePolicy | ((prev: LeavePolicy) => LeavePolicy)) => {
     const updatedPolicy = typeof newPol === 'function' ? newPol(leavePolicy) : newPol;
     await updateLeavePolicy(updatedPolicy);
@@ -837,11 +846,14 @@ const App: React.FC = () => {
       }
     } catch (error: any) {
       log.error("Login failed", error);
-      const msg = error.code === 'auth/invalid-email' ? 'Please use a valid email address.' :
-        error.code === 'auth/user-not-found' ? 'User not found in Firebase.' :
-          error.code === 'auth/wrong-password' ? 'Incorrect password.' :
-            error.code === 'auth/invalid-credential' ? 'Invalid credentials (email or password).' :
-              `Login failed (${error.code}). Please try again.`;
+      const msg = error.code === 'auth/username-unavailable' ? 'Username not found or account is disabled.' :
+        error.code === 'auth/username-lookup-failed' ? 'Unable to verify username right now. Try logging in with your email address.' :
+          error.code === 'auth/user-disabled' ? 'Your account has been disabled. Please contact your administrator.' :
+            error.code === 'auth/invalid-email' ? 'Please use a valid email address.' :
+              error.code === 'auth/user-not-found' ? 'User not found in Firebase.' :
+                error.code === 'auth/wrong-password' ? 'Incorrect password.' :
+                  error.code === 'auth/invalid-credential' ? 'Invalid credentials (email or password).' :
+                    `Login failed (${error.code}). Please try again.`;
       setAdminLoginError(msg);
       setIsLoading(false);
     }
@@ -1158,10 +1170,9 @@ const App: React.FC = () => {
     subscribedKeyRef.current = currentKey;
 
     if (authUser.type === UserType.ADMIN) {
-      const shouldSubscribe = 
-        currentView === AppView.ADMIN_PORTAL_SUBMISSION_REVIEW || 
-        currentView === AppView.ADMIN_PORTAL_DRAFTS || 
-        currentView === AppView.ADMIN_PORTAL_SITE_MANAGEMENT;
+      const shouldSubscribe =
+        currentView === AppView.ADMIN_PORTAL_SUBMISSION_REVIEW ||
+        currentView === AppView.ADMIN_PORTAL_DRAFTS;
 
       if (shouldSubscribe && !hasSubmissionsSubscribedRef.current) {
         hasSubmissionsSubscribedRef.current = true;
@@ -2320,11 +2331,11 @@ const App: React.FC = () => {
     roles: roles,
     setRoles: handleUpdateRoles,
     staffUsers: staffUsers,
-    setStaffUsers: handleUpdateStaffUsers,
+    setStaffUsers: handleSyncStaffUsersState,
     workflowConfigs: workflowConfigs,
     setWorkflowConfigs: handleUpdateWorkflows,
     sites: sites,
-    setSites: handleUpdateSites,
+    setSites: handleSyncSitesState,
     toggleSectionStatus: formBuilder.toggleSectionStatus,
     toggleFieldStatus: formBuilder.toggleFieldStatus,
     editableFieldIds: editableFieldIds,

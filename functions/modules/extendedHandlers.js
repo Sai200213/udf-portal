@@ -12,6 +12,7 @@ module.exports = function registerExtendedHandlers({
     resolveStaffAuthz,
     assertPortalWritable,
     computeAndApplyUserClaims,
+    hasStaffAccessDowngraded,
     resolveEmployeeDocAdmin,
     resolveSubmissionDocAdmin,
     resolveLeaveBalanceKey,
@@ -1912,11 +1913,25 @@ exports.updateStaffUserServer = secureOnCall({ timeoutSeconds: 60 }, async (requ
 
         const overridesChanged = JSON.stringify(prevOverrides) !== JSON.stringify(cleanOverrides);
         if (overridesChanged) {
-            await computeAndApplyUserClaims(cleanUid, staffSnap.exists ? cleanUid : cleanUid, {
-                ...currentData,
-                ...overrideUpdates
-            }).catch(() => { });
-            await admin.auth().revokeRefreshTokens(cleanUid).catch(() => { });
+            const priorUser = await admin.auth().getUser(cleanUid).catch(() => null);
+            const priorClaims = (priorUser && priorUser.customClaims) || null;
+            const afterMerged = { ...currentData, ...overrideUpdates };
+            const claimsRes = await computeAndApplyUserClaims(cleanUid, cleanUid, afterMerged).catch(() => null);
+
+            if (hasStaffAccessDowngraded({
+                priorClaims,
+                newClaimsRes: claimsRes,
+                beforeData: currentData,
+                afterData: afterMerged
+            })) {
+                await admin.auth().revokeRefreshTokens(cleanUid).catch(() => { });
+            }
+
+            const tsUpdate = { claimsUpdatedAt: admin.firestore.FieldValue.serverTimestamp() };
+            await Promise.all([
+                staffSnap.exists ? staffRef.set(tsUpdate, { merge: true }).catch(() => { }) : Promise.resolve(),
+                legacyUserSnap.exists ? legacyUserRef.set(tsUpdate, { merge: true }).catch(() => { }) : Promise.resolve()
+            ]);
         }
 
         await db.collection('audit_logs').add({
@@ -2018,8 +2033,10 @@ exports.updateStaffUserServer = secureOnCall({ timeoutSeconds: 60 }, async (requ
         }
     }
 
+    let priorClaims = null;
     try {
         const authUser = await admin.auth().getUser(cleanUid);
+        priorClaims = authUser.customClaims || null;
         const authUpdates = {};
         if ((authUser.email || '').toLowerCase() !== cleanEmail) {
             authUpdates.email = cleanEmail;
@@ -2135,12 +2152,23 @@ exports.updateStaffUserServer = secureOnCall({ timeoutSeconds: 60 }, async (requ
         }
     });
 
-    await computeAndApplyUserClaims(cleanUid, cleanUid, {
-        ...currentData,
-        ...allowlistedUpdates
-    }).catch(() => { });
+    const mergedAfter = { ...currentData, ...allowlistedUpdates };
+    const claimsRes = await computeAndApplyUserClaims(cleanUid, cleanUid, mergedAfter).catch(() => null);
 
-    if (emailChanged || roleChanged) {
+    let beforeRoleData = null;
+    if (roleChanged && currentData.roleId && currentData.roleId !== 'none') {
+        const bRoleSnap = await db.collection('roles').doc(currentData.roleId).get().catch(() => null);
+        beforeRoleData = bRoleSnap && bRoleSnap.exists ? bRoleSnap.data() : null;
+    }
+
+    if (emailChanged || hasStaffAccessDowngraded({
+        priorClaims,
+        newClaimsRes: claimsRes,
+        beforeData: currentData,
+        afterData: mergedAfter,
+        beforeRoleData,
+        afterRoleData: targetRoleSnap.data()
+    })) {
         await admin.auth().revokeRefreshTokens(cleanUid).catch(() => { });
     }
     invalidateServerCache('doc:settings/sites');

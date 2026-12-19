@@ -325,7 +325,11 @@ const AdminStaffManagementPage: React.FC<AdminStaffManagementPageProps> = ({
           isDisabled: false,
           sitesManaged: createSelectedSites
         };
-        setStaffUsers(prev => [...prev, newStaffUser]);
+        setStaffUsers(prev =>
+          prev.some(s => s.id === createdUid)
+            ? prev.map(s => (s.id === createdUid ? { ...s, ...newStaffUser } : s))
+            : [...prev, newStaffUser]
+        );
 
         onNotify(`Account created for ${name}. They can login with email: ${email}`, 'success');
         if (logAction) logAction('CREATE', 'STAFF', `Created staff account for ${name} (${username}) with ${createSelectedSites.length} assigned site(s)`);

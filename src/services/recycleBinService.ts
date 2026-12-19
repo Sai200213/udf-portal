@@ -22,6 +22,7 @@ export interface RecycleBinItem {
   deletedByUid: string;
   deletedByName: string;
   expiresAt: string; // 30 days retention
+  siteId?: string;
   metadata?: Record<string, any>;
 }
 
@@ -39,11 +40,19 @@ export async function moveToRecycleBin(params: {
   data: any;
   deletedByUid: string;
   deletedByName: string;
+  siteId?: string;
   metadata?: Record<string, any>;
 }): Promise<string> {
   const docRef = doc(collection(db, RECYCLE_BIN_COLLECTION));
   const now = new Date();
   const expires = new Date(now.getTime() + RETENTION_DAYS * 24 * 60 * 60 * 1000);
+  const resolvedSiteId =
+    params.siteId ||
+    params.metadata?.siteId ||
+    params.data?.currentSiteId ||
+    params.data?.siteId ||
+    (params.itemType === 'SITE' ? params.originalId : '') ||
+    '';
 
   const binItem: Omit<RecycleBinItem, 'id'> = {
     itemType: params.itemType,
@@ -55,6 +64,7 @@ export async function moveToRecycleBin(params: {
     deletedByUid: params.deletedByUid || 'system',
     deletedByName: params.deletedByName || 'Admin',
     expiresAt: expires.toISOString(),
+    ...(resolvedSiteId ? { siteId: resolvedSiteId } : {}),
     ...(params.metadata ? { metadata: params.metadata } : {})
   };
 

@@ -187,6 +187,7 @@ const PERMISSION_MODULES: PermissionModule[] = [
       { key: Permission.EMPLOYEES_EDIT_PROFILE, label: 'Edit Profile Fields', explanation: 'Allows manually editing text details, sites, or designations in employee records.' },
       { key: Permission.EMPLOYEES_ACTION_RELIEVE, label: 'Relieve Employee', explanation: 'Allows terminating active employee profiles and setting relieving status.' },
       { key: Permission.EMPLOYEES_ACTION_REJOIN, label: 'Rejoin Employee', explanation: 'Allows re-hiring a relieved employee under a new ID.' },
+      { key: Permission.EMPLOYEES_ACTION_PROMOTE, label: 'Promote Employee', explanation: 'Allows promoting active employees to a new designation or site.' },
       { key: Permission.EMPLOYEES_ACTION_RESTORE, label: 'Restore Employee', explanation: 'Allows restoring soft-deleted employee files from Trash.' },
       { key: Permission.DELETE_EMPLOYEE, label: 'Hard Delete Employees', explanation: 'Allows permanently purging active/relieved guard records from the database.' },
       { key: Permission.EXPORT_DATA, label: 'Export Personnel Data', explanation: 'Allows downloading the guard directory spreadsheet (CSV/Excel).' },
@@ -679,10 +680,17 @@ const AdminRoleManagementPage: React.FC<AdminRoleManagementPageProps> = ({
     const m = PERMISSION_MODULES.find(mod => mod.id === moduleId);
     if (!m) return;
 
+    const applySubOptionOverrides = (options: { key: Permission }[]) => {
+      options.forEach(o => {
+        const state = localSubOptions[o.key] || 'INHERIT';
+        if (state === 'INHERIT') delete overrides[o.key];
+        else overrides[o.key] = state === 'ALLOW';
+      });
+    };
+
     if (localAccessLevel === 'INHERIT') {
       delete overrides[m.viewPermission];
-      m.readOnlyOptions.forEach(o => delete overrides[o.key]);
-      m.decisionOptions.forEach(o => delete overrides[o.key]);
+      applySubOptionOverrides([...m.readOnlyOptions, ...m.decisionOptions]);
     } else if (localAccessLevel === 'DISABLED') {
       overrides[m.viewPermission] = false;
       m.readOnlyOptions.forEach(o => overrides[o.key] = false);
@@ -690,19 +698,10 @@ const AdminRoleManagementPage: React.FC<AdminRoleManagementPageProps> = ({
     } else if (localAccessLevel === 'READ_ONLY') {
       overrides[m.viewPermission] = true;
       m.decisionOptions.forEach(o => overrides[o.key] = false);
-      m.readOnlyOptions.forEach(o => {
-        const state = localSubOptions[o.key] || 'INHERIT';
-        if (state === 'INHERIT') delete overrides[o.key];
-        else overrides[o.key] = state === 'ALLOW';
-      });
+      applySubOptionOverrides(m.readOnlyOptions);
     } else if (localAccessLevel === 'DECISION') {
       overrides[m.viewPermission] = true;
-      const allOpts = [...m.readOnlyOptions, ...m.decisionOptions];
-      allOpts.forEach(o => {
-        const state = localSubOptions[o.key] || 'INHERIT';
-        if (state === 'INHERIT') delete overrides[o.key];
-        else overrides[o.key] = state === 'ALLOW';
-      });
+      applySubOptionOverrides([...m.readOnlyOptions, ...m.decisionOptions]);
     }
 
     if (m.scopeAllPermission) {

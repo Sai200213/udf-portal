@@ -430,6 +430,7 @@ const EmployeeFormPage: React.FC<EmployeeFormPageProps> = ({ sections, isLoading
   const passwordInputRef = useRef<HTMLInputElement>(null);
   const autoSaveTimeout = useRef<NodeJS.Timeout | null>(null);
   const isSavingRef = useRef(false);  // Use ref (not state) to avoid re-triggering the effect
+  const pendingSaveStepRef = useRef<number | null>(null); // Queues rapid saves so uploads/steps are never dropped
   const lastSavedDataRef = useRef<string>(''); // Track last saved snapshot to avoid duplicate saves
   const hasShownFirstSavePopup = useRef(false); // Show recovery code popup only ONCE for guests
   const [codeCopied, setCodeCopied] = useState(false); // Copy feedback for code badge
@@ -483,26 +484,41 @@ const EmployeeFormPage: React.FC<EmployeeFormPageProps> = ({ sections, isLoading
     } catch (e) { /* quota exceeded — ignore */ }
   }, [formData]);
 
-  // ─── Milestone Draft Sync: Synchronizes local draft to Firestore only at key milestones ───
+  // ─── Milestone Draft Sync: Synchronizes local draft to Firestore cleanly with save queueing ───
   const syncDraftMilestone = useCallback(async (stepToSave?: number) => {
-    if (!hasSelectedAuth || isFormEmpty(formData, referralInvite) || isSavingRef.current) return;
-    const targetStep = stepToSave !== undefined ? stepToSave : currentStep;
-    const saveSnapshot = JSON.stringify({ data: formData, step: targetStep });
-    if (saveSnapshot === lastSavedDataRef.current) return;
+    const targetStep = stepToSave !== undefined ? stepToSave : currentStepRef.current;
+    if (!hasSelectedAuth || isFormEmpty(formDataRef.current, referralInvite)) return;
+
+    if (isSavingRef.current) {
+      pendingSaveStepRef.current = targetStep;
+      return;
+    }
 
     isSavingRef.current = true;
     setIsSavingDraft(true);
+    let stepCursor: number | null = targetStep;
     try {
-      const draftId = await onSaveDraft(formData, targetStep, savedDraftId || undefined);
-      if (draftId) {
-        setSavedDraftId(draftId);
-        lastSavedDataRef.current = saveSnapshot;
-        sessionStorage.setItem(SS_SAVED_DRAFT_ID, JSON.stringify(draftId));
-        localStorage.setItem(SS_SAVED_DRAFT_ID, JSON.stringify(draftId));
+      while (stepCursor !== null) {
+        pendingSaveStepRef.current = null;
+        const latestData = formDataRef.current;
+        if (isFormEmpty(latestData, referralInvite)) break;
+
+        const saveSnapshot = JSON.stringify({ data: latestData, step: stepCursor });
+        if (saveSnapshot !== lastSavedDataRef.current) {
+          const draftId = await onSaveDraft(latestData, stepCursor, savedDraftIdRef.current || undefined);
+          if (draftId) {
+            savedDraftIdRef.current = draftId;
+            setSavedDraftId(draftId);
+            lastSavedDataRef.current = saveSnapshot;
+            sessionStorage.setItem(SS_SAVED_DRAFT_ID, JSON.stringify(draftId));
+            localStorage.setItem(SS_SAVED_DRAFT_ID, JSON.stringify(draftId));
+          }
+        }
+        stepCursor = pendingSaveStepRef.current;
       }
     } catch (e: any) {
       if (e?.message?.includes('APPLICATION_ALREADY_SUBMITTED')) {
-        const subId = e.message.split(':')[1] || savedDraftId || '';
+        const subId = e.message.split(':')[1] || savedDraftIdRef.current || '';
         await clearOnboardingSession();
         setFormData({});
         setIsSubmitted(true);
@@ -511,10 +527,11 @@ const EmployeeFormPage: React.FC<EmployeeFormPageProps> = ({ sections, isLoading
       }
       console.warn('[MILESTONE-SAVE] Draft sync failed:', e);
     } finally {
+      pendingSaveStepRef.current = null;
       isSavingRef.current = false;
       setIsSavingDraft(false);
     }
-  }, [formData, currentStep, hasSelectedAuth, onSaveDraft, referralInvite, savedDraftId, linkedUid]);
+  }, [hasSelectedAuth, onSaveDraft, referralInvite]);
 
   // ─── Persist currentStep ───
   useEffect(() => {
@@ -1000,10 +1017,14 @@ const EmployeeFormPage: React.FC<EmployeeFormPageProps> = ({ sections, isLoading
         localStorage.setItem('portalType', 'onboarding');
 
         let user: any = null;
+        let prevAnonIdToken: string | undefined = undefined;
+        let switchedFromGuest = false;
         if (hasSelectedAuth && auth.currentUser?.isAnonymous) {
-          // Mid-form linking from Guest Mode: use official Firebase linkWithPopup to preserve UID and draft ownership!
+          // Mid-form linking from Guest Mode: use official Firebase linkWithPopup (falls back to signInWithCredential without a second popup)
           const linkResult = await linkWithGoogleForOnboarding();
           user = linkResult.user;
+          switchedFromGuest = linkResult.wasLinked === false;
+          prevAnonIdToken = linkResult.prevAnonIdToken;
         } else {
           user = await loginWithGoogleForOnboarding();
         }
@@ -1028,6 +1049,7 @@ const EmployeeFormPage: React.FC<EmployeeFormPageProps> = ({ sections, isLoading
           const conflictMessage = await checkLinkedUidExists(user.uid, user.email);
           if (conflictMessage) {
             setAuthError(conflictMessage);
+            if (hasSelectedAuth) toast.error(conflictMessage);
             setLinkedUid(null); // Prevent UI from showing as linked
             await signOut(auth); // Kill the conflicting Google session
             
@@ -1036,6 +1058,15 @@ const EmployeeFormPage: React.FC<EmployeeFormPageProps> = ({ sections, isLoading
               await loginAnonymously();
             }
             return;
+          }
+          if (switchedFromGuest && prevAnonIdToken && savedDraftId) {
+            // Transfer ownership of the active Guest draft to the verified Google account before saving/previewing
+            try {
+              const { claimGuestDraftForGoogle } = await import('../src/services/employeeService');
+              await claimGuestDraftForGoogle(savedDraftId, prevAnonIdToken);
+            } catch (claimErr) {
+              console.warn('[Google Auth] Could not transfer guest draft ownership:', claimErr);
+            }
           }
           setLinkedUid(user.uid);
           setRawGoogleUser(user);
@@ -1191,7 +1222,9 @@ const EmployeeFormPage: React.FC<EmployeeFormPageProps> = ({ sections, isLoading
         }
       } catch (e: any) {
         console.error("Auth Selection Error:", e);
-        setAuthError(e.message || "Google Sign-In failed. Please try again or continue as Guest.");
+        const msg = e.message || "Google Sign-In failed. Please try again or continue as Guest.";
+        setAuthError(msg);
+        if (hasSelectedAuth) toast.error(msg);
       } finally {
         setTimeout(() => {
           isLinkingGoogleRef.current = false;
@@ -1524,16 +1557,28 @@ const EmployeeFormPage: React.FC<EmployeeFormPageProps> = ({ sections, isLoading
                 }));
               }
             } else {
-              // Stale saved invite - either doesn't exist, status !== 'Active', isSingleUseConsumed, or calendar expired
-              if (!invite || invite.status === 'Revoked') {
-                setInviteError("This referral invitation is inactive.");
-              } else {
-                setInviteError("This referral invitation has expired.");
+              // Stale saved invite without URL ?ref=: only show error if the user is mid-draft/mid-session; otherwise clear quietly
+              const hasActiveOnboardingSession = Boolean(
+                savedDraftId ||
+                initialDraft?.id ||
+                sessionStorage.getItem(SS_SAVED_DRAFT_ID) ||
+                localStorage.getItem(SS_SAVED_DRAFT_ID) ||
+                sessionStorage.getItem(SS_HAS_AUTH) === 'true' ||
+                localStorage.getItem(SS_HAS_AUTH) === 'true'
+              );
+              if (hasActiveOnboardingSession) {
+                if (!invite || invite.status === 'Revoked') {
+                  setInviteError("This referral invitation is inactive.");
+                } else {
+                  setInviteError("This referral invitation has expired.");
+                }
               }
-              clearOnboardingSession();
+              await clearOnboardingSession();
             }
           } catch (e) {
             console.error("Error loading saved referral invite:", e);
+            sessionStorage.removeItem('referralInviteId');
+            localStorage.removeItem('referralInviteId');
           } finally {
             setIsInviteLoading(false);
           }
@@ -1544,9 +1589,9 @@ const EmployeeFormPage: React.FC<EmployeeFormPageProps> = ({ sections, isLoading
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Track Form Start
+  // Track Form Start (skip when resuming an already-saved draft so Starts isn't double-counted)
   useEffect(() => {
-    if (hasSelectedAuth && referralInvite) {
+    if (hasSelectedAuth && referralInvite && !initialDraft?.id && !savedDraftId) {
       const refId = referralInvite.id;
       const sessionStarted = sessionStorage.getItem(`ref_started_${refId}`);
       if (!sessionStarted) {
@@ -2016,8 +2061,11 @@ const EmployeeFormPage: React.FC<EmployeeFormPageProps> = ({ sections, isLoading
           }
         });
       }
+      formDataRef.current = newData;
       return newData;
     });
+    // Sync ref immediately too so consecutive uploads in the same tick never drop a field
+    formDataRef.current = { ...formDataRef.current, [fieldId]: value };
 
     // Helper to safely extract storage path string
     const getStoragePath = (val: any): string | null => {
@@ -2089,14 +2137,9 @@ const EmployeeFormPage: React.FC<EmployeeFormPageProps> = ({ sections, isLoading
           }
         }
 
-        // Document upload / replacement completed: Immediately persist to Firestore cloud draft without waiting for 'Next' button
-        const updated = { ...formDataRef.current, [fieldId]: value };
-        onSaveDraft(updated, currentStepRef.current, savedDraftIdRef.current || undefined).then((draftId) => {
-          if (draftId) {
-            setSavedDraftId(draftId);
-            lastSavedDataRef.current = JSON.stringify({ data: updated, step: currentStepRef.current });
-            sessionStorage.setItem(SS_SAVED_DRAFT_ID, JSON.stringify(draftId));
-            localStorage.setItem(SS_SAVED_DRAFT_ID, JSON.stringify(draftId));
+        // Document upload / replacement completed: Immediately queue cloud draft sync so rapid uploads never drop
+        syncDraftMilestone(currentStepRef.current).then(() => {
+          if (savedDraftIdRef.current) {
             toast.success('Document saved to cloud draft!', { duration: 2500, id: `draft-save-${fieldId}` });
           }
         }).catch((err) => {
@@ -2120,7 +2163,7 @@ const EmployeeFormPage: React.FC<EmployeeFormPageProps> = ({ sections, isLoading
         return newErrors;
       });
     }
-  }, [activeSections, validateSingleField, SITE_FIELD_ID, SUBUNIT_FIELD_ID, isSiteField, isDesignationField, isSubunitField, onSaveDraft]);
+  }, [activeSections, validateSingleField, SITE_FIELD_ID, SUBUNIT_FIELD_ID, isSiteField, isDesignationField, isSubunitField, onSaveDraft, syncDraftMilestone]);
 
   const validateStepFields = useCallback((stepIndex: number): { isValid: boolean; errors: Record<string, string> } => {
     const errors: Record<string, string> = {};

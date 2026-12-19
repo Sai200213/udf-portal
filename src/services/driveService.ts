@@ -27,7 +27,10 @@ export const createEmployeeFolder = async (employeeName: string, uniqueId: strin
 };
 
 export const syncEmployeeToGoogleDrive = async (recordId: string, targetType?: string) => {
-    const fn = httpsCallable<{ recordId: string; targetType?: string }, { success: boolean; count: number; folderUrl?: string }>(functions, 'syncEmployeeToGoogleDriveServer');
+    const fn = httpsCallable<
+        { recordId: string; targetType?: string },
+        { success: boolean; status?: string; count: number; totalCount?: number; folderUrl?: string; sheetsStatus?: string }
+    >(functions, 'syncEmployeeToGoogleDriveServer', { timeout: 300000 });
     return await fn({ recordId, targetType });
 };
 

@@ -128,20 +128,18 @@ const AdminStaffProfilePage: React.FC<AdminStaffProfilePageProps> = ({
     return userRole?.permissions?.includes(p) || false;
   }, [serverAuthz, authUser, isSuperAdmin, userRole]);
 
-  // BUG-A56-02: Read real-time site headcounts from master employees collection
-  const [siteHeadcounts, setSiteHeadcounts] = useState<Record<string, number>>({});
-
-  useEffect(() => {
-    let cancelled = false;
-    getSiteHeadcounts(sites, defaultFormSections).then(counts => {
-      if (!cancelled) setSiteHeadcounts(counts);
-    }).catch(err => console.warn("Failed to load site headcounts from employees:", err));
-    return () => { cancelled = true; };
-  }, [sites]);
-
-  const getSiteHeadcount = (siteName: string) => {
-    return siteHeadcounts[siteName] || 0;
-  };
+  const hasSiteViewScopeAll = useMemo(() => (
+    isSuperAdmin ||
+    serverAuthz.isSuperAdmin ||
+    hasPermission(Permission.EMPLOYEES_VIEW_SCOPE_ALL) ||
+    hasPermission(Permission.SUBMISSIONS_VIEW_SCOPE_ALL) ||
+    hasPermission(Permission.LEAVES_VIEW_SCOPE_ALL) ||
+    hasPermission(Permission.ACCOUNT_UPDATES_VIEW_SCOPE_ALL) ||
+    hasPermission(Permission.RESIGNATIONS_VIEW_SCOPE_ALL) ||
+    hasPermission(Permission.SITES_MANAGE) ||
+    hasPermission(Permission.MANAGE_SITES) ||
+    hasPermission('MANAGE_ALL_SITES' as Permission)
+  ), [isSuperAdmin, serverAuthz.isSuperAdmin, hasPermission]);
 
   const assignedSites = useMemo(() => {
     return sites.filter(s => {
@@ -155,8 +153,28 @@ const AdminStaffProfilePage: React.FC<AdminStaffProfilePageProps> = ({
     });
   }, [sites, authUser, staffDetails]);
 
+  // BUG-A56-02: Read real-time site headcounts from master employees collection using only permitted site IDs
+  const [siteHeadcounts, setSiteHeadcounts] = useState<Record<string, number>>({});
+
+  useEffect(() => {
+    let cancelled = false;
+    const targetSites = hasSiteViewScopeAll ? sites : assignedSites;
+    if (targetSites.length === 0) {
+      setSiteHeadcounts({});
+      return;
+    }
+    getSiteHeadcounts(targetSites, defaultFormSections).then(counts => {
+      if (!cancelled) setSiteHeadcounts(counts);
+    }).catch(err => console.warn("Failed to load site headcounts from employees:", err));
+    return () => { cancelled = true; };
+  }, [hasSiteViewScopeAll, sites, assignedSites]);
+
+  const getSiteHeadcount = (siteName: string, siteId?: string) => {
+    return siteHeadcounts[siteId || ''] ?? siteHeadcounts[siteName] ?? 0;
+  };
+
   const totalPersonnelManagedDirectly = useMemo(() => {
-    return assignedSites.reduce((acc, site) => acc + getSiteHeadcount(site.name), 0);
+    return assignedSites.reduce((acc, site) => acc + getSiteHeadcount(site.name, site.id), 0);
   }, [assignedSites, siteHeadcounts]);
 
   // Hierarchy Logic (capability & active site supervision based — UDF-AUD-413)
@@ -199,7 +217,7 @@ const AdminStaffProfilePage: React.FC<AdminStaffProfilePageProps> = ({
         const hasFieldCapability = s.roleId === 'role-field-officer' || assignedSitesForStaff.length > 0;
         if (!hasFieldCapability) return null;
 
-        const foHeadcount = assignedSitesForStaff.reduce((acc, site) => acc + getSiteHeadcount(site.name), 0);
+        const foHeadcount = assignedSitesForStaff.reduce((acc, site) => acc + getSiteHeadcount(site.name, site.id), 0);
         return {
           ...s,
           roleLabel: role?.name || 'Operations Supervisor',
@@ -287,7 +305,7 @@ const AdminStaffProfilePage: React.FC<AdminStaffProfilePageProps> = ({
                     {fo.sites.map(site => (
                       <div key={site.id} className="flex items-center justify-between text-xs py-1.5 px-2 bg-white rounded border border-gray-100">
                         <span className="text-gray-600 font-medium">{site.name}</span>
-                        <span className="text-indigo-600 font-bold">{getSiteHeadcount(site.name)} Personnel</span>
+                        <span className="text-indigo-600 font-bold">{getSiteHeadcount(site.name, site.id)} Personnel</span>
                       </div>
                     ))}
                     {fo.sites.length === 0 && <p className="text-xs text-gray-400 italic">No sites assigned</p>}
@@ -317,7 +335,7 @@ const AdminStaffProfilePage: React.FC<AdminStaffProfilePageProps> = ({
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
             {assignedSites.map(site => {
-              const headcount = getSiteHeadcount(site.name);
+              const headcount = getSiteHeadcount(site.name, site.id);
               return (
                 <div key={site.id} className="bg-white rounded-xl shadow-sm border border-gray-200 p-6 hover:shadow-md transition-shadow flex flex-col">
                   <div className="flex justify-between items-start mb-4">

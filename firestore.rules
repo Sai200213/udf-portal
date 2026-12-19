@@ -75,28 +75,33 @@ service cloud.firestore {
 
     // Staff operational permissions for managing employees / submissions
     function canAdminManageEmployees() {
-      return isSuperAdmin() ||
-             hasPermission('SUBMISSIONS_APPROVE') ||
-             hasPermission('SUBMISSIONS_REJECT') ||
-             hasPermission('SUBMISSIONS_ADD_COMMENTS') ||
-             hasPermission('SUBMISSIONS_EDIT_COMMENTS') ||
-             hasPermission('SUBMISSIONS_REVERT_DECISION') ||
-             hasPermission('SUBMISSIONS_CREATE_CORRECTION_LINK') ||
-             hasPermission('SUBMISSIONS_VIEW_CORRECTION_LINKS') ||
-             hasPermission('SUBMISSIONS_ASSIGN_EMPLOYEE_ID') ||
-             hasPermission('EMPLOYEES_MANAGE_DEPLOYMENTS') ||
-             hasPermission('EMPLOYEES_MANAGE_CLIENT_IDS') ||
-             hasPermission('EMPLOYEES_REQUEST_CORRECTION') ||
-             hasPermission('EMPLOYEES_MARK_PROFILE_COMPLETE') ||
-             hasPermission('EMPLOYEES_EDIT_PROFILE') ||
-             hasPermission('EMPLOYEES_CORRECT_ID') ||
-             hasPermission('EMPLOYEES_ACTION_RESTORE') ||
-             hasPermission('EMPLOYEES_ACTION_RELIEVE') ||
-             hasPermission('EMPLOYEES_ACTION_REJOIN') ||
-             hasPermission('ACCOUNT_UPDATES_APPROVE') ||
-             hasPermission('LEAVES_APPROVE') ||
-             hasPermission('RESIGNATIONS_APPROVE') ||
-             hasPermission('EMPLOYEES_IMPORT');
+      return isRegisteredUser() &&
+             request.auth.token.get('isDisabled', false) != true && (
+               request.auth.token.get('isSuperAdmin', false) == true ||
+               request.auth.token.get('permissions', []).hasAny([
+                 'SUBMISSIONS_APPROVE',
+                 'SUBMISSIONS_REJECT',
+                 'SUBMISSIONS_ADD_COMMENTS',
+                 'SUBMISSIONS_EDIT_COMMENTS',
+                 'SUBMISSIONS_REVERT_DECISION',
+                 'SUBMISSIONS_CREATE_CORRECTION_LINK',
+                 'SUBMISSIONS_VIEW_CORRECTION_LINKS',
+                 'SUBMISSIONS_ASSIGN_EMPLOYEE_ID',
+                 'EMPLOYEES_MANAGE_DEPLOYMENTS',
+                 'EMPLOYEES_MANAGE_CLIENT_IDS',
+                 'EMPLOYEES_REQUEST_CORRECTION',
+                 'EMPLOYEES_MARK_PROFILE_COMPLETE',
+                 'EMPLOYEES_EDIT_PROFILE',
+                 'EMPLOYEES_CORRECT_ID',
+                 'EMPLOYEES_ACTION_RESTORE',
+                 'EMPLOYEES_ACTION_RELIEVE',
+                 'EMPLOYEES_ACTION_REJOIN',
+                 'ACCOUNT_UPDATES_APPROVE',
+                 'LEAVES_APPROVE',
+                 'RESIGNATIONS_APPROVE',
+                 'EMPLOYEES_IMPORT'
+               ])
+             );
     }
 
     function canAdminDeleteEmployees() {
@@ -287,8 +292,8 @@ service cloud.firestore {
         ))
       ));
       allow create: if (isPortalWritable() || isSuperAdmin()) && (
-        (canAdminManageEmployees() && canStaffViewSite(request.resource.data.get('siteId', request.resource.data.get('currentSiteId', ''))))
-        || (isAuthenticated() && request.resource.data.status in ['Pending', 'Pending Review', 'Draft'])
+        (isAuthenticated() && request.resource.data.status in ['Pending', 'Pending Review', 'Draft'])
+        || (canAdminManageEmployees() && canStaffViewSite(request.resource.data.get('siteId', request.resource.data.get('currentSiteId', ''))))
       );
       allow update: if (isPortalWritable() || isSuperAdmin()) && (
         (canAdminManageEmployees() && canStaffViewSite(resource.data.get('siteId', resource.data.get('currentSiteId', '')))) 
@@ -314,7 +319,7 @@ service cloud.firestore {
       allow list: if (isAdmin() && canStaffViewSite(resource.data.get('siteId', resource.data.get('currentSiteId', '')))) || (isAuthenticated() && (
         resource.data.ownerUid == request.auth.uid || 
         resource.data.get('activeSessionUid', '') == request.auth.uid ||
-        (request.auth.token.get('email_verified', false) == true && resource.data.ownerEmail != null && resource.data.ownerEmail == request.auth.token.email)
+        (request.auth.token.get('email_verified', false) == true && resource.data.ownerEmail == request.auth.token.email)
       ));
       // Anyone authenticated can create their draft by recovery code ID (bind ownerUid to caller unless admin)
       allow create: if isPortalWritable() && isAuthenticated() && (

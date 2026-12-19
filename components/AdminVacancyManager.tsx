@@ -146,14 +146,17 @@ const AdminVacancyManager: React.FC<AdminVacancyManagerProps> = ({ userRole, isS
             alert("Please enter a valid job title or select a designation.");
             return;
         }
-        if (!vacancyForm.openingsCount || Number(vacancyForm.openingsCount) < 1) {
+        if (!vacancyForm.count || Number(vacancyForm.count) < 1) {
             alert("Please specify at least 1 opening.");
             return;
         }
 
         try {
+            const { id: _dropId, ...restVacancyForm } = vacancyForm as any;
             const payload = {
-                ...vacancyForm,
+                ...restVacancyForm,
+                count: Number(vacancyForm.count),
+                createdAt: (editingVacancy as any)?.createdAt || new Date().toISOString(),
                 siteId: selectedSiteId,
                 siteName: site.name,
                 // Inherit site contact if not overridden (optional logic, for now simple)
@@ -463,7 +466,7 @@ const AdminVacancyManager: React.FC<AdminVacancyManagerProps> = ({ userRole, isS
                             <div className="grid grid-cols-3 gap-4">
                                 <div>
                                     <label className="block text-sm font-medium mb-1">Openings</label>
-                                    <input type="number" className="w-full p-2 border rounded" value={vacancyForm.count} onChange={e => setVacancyForm({ ...vacancyForm, count: parseInt(e.target.value) })} />
+                                    <input type="number" min={1} className="w-full p-2 border rounded" value={vacancyForm.count || ''} onChange={e => setVacancyForm({ ...vacancyForm, count: e.target.value === '' ? 0 : parseInt(e.target.value, 10) || 0 })} />
                                 </div>
                                 <div>
                                     <label className="block text-sm font-medium mb-1">Salary Range</label>

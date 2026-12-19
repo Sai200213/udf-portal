@@ -224,6 +224,37 @@ export const getFormDraft = async (draftId: string) => {
     return null;
 };
 
+export const claimGuestDraftForGoogle = async (draftId: string, anonIdToken: string): Promise<boolean> => {
+    try {
+        const claimFn = httpsCallable<{ draftId: string; anonIdToken: string }, { claimed: boolean }>(functions, 'claimGuestDraftForGoogleServer');
+        const res = await claimFn({ draftId, anonIdToken });
+        return res.data?.claimed === true;
+    } catch (err) {
+        console.warn('[claimGuestDraftForGoogle] Could not transfer guest draft:', err);
+        return false;
+    }
+};
+
+const hasActiveSubmissionForGoogleUser = async (uid?: string, email?: string | null): Promise<boolean> => {
+    const subsRef = collection(db, SUBMISSIONS_COLLECTION);
+    const checks: Promise<any>[] = [];
+    if (uid) {
+        checks.push(getDocs(query(subsRef, where('linkedUid', '==', uid), limit(3))));
+        checks.push(getDocs(query(subsRef, where('ownerUid', '==', uid), limit(3))));
+        checks.push(getDocs(query(subsRef, where('uid', '==', uid), limit(3))));
+    } else if (email) {
+        checks.push(getDocs(query(subsRef, where('linkedGoogleEmail', '==', email), limit(3))));
+    }
+    if (checks.length === 0) return false;
+    const snaps = await Promise.all(checks);
+    return snaps.some((s) =>
+        s.docs.some((d: any) => {
+            const subData = d.data() || {};
+            return subData.status !== 'Rejected' && subData.status !== 'Deleted' && !subData.deletedAt;
+        })
+    );
+};
+
 export const getDraftByUser = async (uid: string, email?: string | null): Promise<DraftSubmission | null> => {
     if (!uid && !email) return null;
     try {
@@ -236,13 +267,10 @@ export const getDraftByUser = async (uid: string, email?: string | null): Promis
                 const docs = snap.docs.map(d => ({ id: d.id, ...d.data() } as DraftSubmission));
                 docs.sort((a, b) => (new Date(b.lastUpdated || 0).getTime()) - (new Date(a.lastUpdated || 0).getTime()));
                 const candidate = docs[0];
-                const subCheck = await getDoc(doc(db, SUBMISSIONS_COLLECTION, candidate.id));
-                if (subCheck.exists()) {
-                    const subData = subCheck.data();
-                    if (subData.status !== 'Rejected' && subData.status !== 'Deleted' && !subData.deletedAt) {
-                        try { await deleteDoc(doc(db, DRAFTS_COLLECTION, candidate.id)); } catch (e) { }
-                        return null;
-                    }
+                const alreadySubmitted = await hasActiveSubmissionForGoogleUser(uid, email);
+                if (alreadySubmitted) {
+                    try { await deleteDoc(doc(db, DRAFTS_COLLECTION, candidate.id)); } catch (e) { }
+                    return null;
                 }
                 return candidate;
             }
@@ -254,13 +282,10 @@ export const getDraftByUser = async (uid: string, email?: string | null): Promis
                 const docs = snapEmail.docs.map(d => ({ id: d.id, ...d.data() } as DraftSubmission));
                 docs.sort((a, b) => (new Date(b.lastUpdated || 0).getTime()) - (new Date(a.lastUpdated || 0).getTime()));
                 const candidate = docs[0];
-                const subCheck = await getDoc(doc(db, SUBMISSIONS_COLLECTION, candidate.id));
-                if (subCheck.exists()) {
-                    const subData = subCheck.data();
-                    if (subData.status !== 'Rejected' && subData.status !== 'Deleted' && !subData.deletedAt) {
-                        try { await deleteDoc(doc(db, DRAFTS_COLLECTION, candidate.id)); } catch (e) { }
-                        return null;
-                    }
+                const alreadySubmitted = await hasActiveSubmissionForGoogleUser(uid, email);
+                if (alreadySubmitted) {
+                    try { await deleteDoc(doc(db, DRAFTS_COLLECTION, candidate.id)); } catch (e) { }
+                    return null;
                 }
                 return candidate;
             }
@@ -429,23 +454,9 @@ export const getGlobalStats = async (
         }
 
         if (allowedCounts?.submissions !== false) {
-            // Count pending submissions matching siteId or data[siteFieldId]
+            // Count pending submissions strictly by siteId (avoids name collisions & Firestore rules 403 on site-scoped staff)
             for (const chunk of idChunks) {
                 pendingSub += await runCount(query(submissionsColl, where("status", "==", "Pending Review"), where("siteId", "in", chunk)));
-            }
-            // If top-level siteId didn't match (e.g. stored in formData map with siteFieldId)
-            if (pendingSub === 0) {
-                const effectiveFieldId = siteFieldId || '52ae217b-2602-4337-a1cd-a1f9bd36a4b0';
-                const combinedTerms = Array.from(new Set([...siteIds, ...(siteNames || [])]));
-                const termChunks = chunkArray(combinedTerms, 10);
-                for (const chunk of termChunks) {
-                    const countFormData = await runCount(query(submissionsColl, where("status", "==", "Pending Review"), where(`formData.${effectiveFieldId}`, "in", chunk)));
-                    if (countFormData > 0) {
-                        pendingSub += countFormData;
-                    } else {
-                        pendingSub += await runCount(query(submissionsColl, where("status", "==", "Pending Review"), where(`data.${effectiveFieldId}`, "in", chunk)));
-                    }
-                }
             }
         }
     } else {
@@ -472,6 +483,10 @@ export const getGlobalStats = async (
 };
 
 export const getEmployeeStatsCounts = async (allowedSiteIds?: string[]) => {
+    // Scoped staff with zero assigned sites must return zero immediately instead of running unfiltered global queries (403)
+    if (Array.isArray(allowedSiteIds) && allowedSiteIds.length === 0) {
+        return { total: 0, googleAuth: 0, manualAuth: 0, pending: 0 };
+    }
     try {
         const empColl = collection(db, EMPLOYEES_COLLECTION);
         let qTotal = query(empColl, where("isActive", "==", true));
@@ -3357,10 +3372,21 @@ export const syncDriveFolder = async (recordId: string) => {
     // CLOUD-7: Execute server-side googleapis Drive & Sheets sync via Cloud Function
     try {
         log.log(`[DRIVE_SYNC] Calling syncEmployeeToGoogleDriveServer for ${recordId}...`);
-        const syncDriveFn = httpsCallable<{ recordId: string; targetType?: string }, { success: boolean; count: number; folderUrl?: string; driveUrls?: Record<string, string> }>(functions, 'syncEmployeeToGoogleDriveServer');
+        const syncDriveFn = httpsCallable<
+            { recordId: string; targetType?: string },
+            { success: boolean; status?: string; count: number; totalCount?: number; folderUrl?: string; driveUrls?: Record<string, string>; sheetsStatus?: string }
+        >(functions, 'syncEmployeeToGoogleDriveServer', { timeout: 300000 });
         const res = await syncDriveFn({ recordId });
-        log.log(`[DRIVE_SYNC] ✅ Server-side Drive sync completed:`, res.data);
-        return { success: true, count: res.data?.count || 0, folderUrl: res.data?.folderUrl };
+        const data = res.data || { success: false, count: 0 };
+        log.log(`[DRIVE_SYNC] Server-side Drive sync finished:`, data);
+        return {
+            success: data.success === true,
+            status: data.status || (data.success ? 'completed' : 'failed'),
+            count: data.count || 0,
+            totalCount: data.totalCount,
+            folderUrl: data.folderUrl,
+            sheetsStatus: data.sheetsStatus
+        };
     } catch (serverErr: any) {
         console.error(`[DRIVE_SYNC] Server-side Drive sync failed:`, serverErr?.message || serverErr);
         throw serverErr;
@@ -4156,62 +4182,32 @@ export const verifyEmployeeLogin = async (employeeId: string, password: string, 
     }
 };
 
-export const getSiteHeadcounts = async (sites: Site[], formSections: FormSection[]) => {
+export const getSiteHeadcounts = async (sites: Site[], _formSections?: FormSection[]) => {
     if (!sites || sites.length === 0) return {};
-
-    const unitField = formSections
-        ?.flatMap(s => s.fields || [])
-        ?.find(f => f && f.label && (f.label.toLowerCase().includes('unit') || f.label.toLowerCase().includes('facility')));
 
     const counts: Record<string, number> = {};
 
     const promises = sites.map(async (site) => {
         try {
-            // Primary check: currentSiteId == site.id
+            // Strictly query by site.id (prevents cross-site name collisions & Firestore rules 403 on site-scoped staff)
             const qById = query(
                 collection(db, EMPLOYEES_COLLECTION),
                 where("isActive", "==", true),
                 where("currentSiteId", "==", site.id)
             );
             const snapById = await getCountFromServer(qById);
-            let count = snapById.data().count;
+            const count = snapById.data().count;
 
-            // Fallback 1: if count is 0 and unitField exists, check data[unitField.id] == site.name
-            if (count === 0 && unitField) {
-                try {
-                    const qByUnit = query(
-                        collection(db, EMPLOYEES_COLLECTION),
-                        where("isActive", "==", true),
-                        where(`data.${unitField.id}`, "==", site.name)
-                    );
-                    const snapByUnit = await getCountFromServer(qByUnit);
-                    count = snapByUnit.data().count;
-                } catch {
-                    // ignore index/permission error
-                }
-            }
-
-            // Fallback 2: if still 0, check siteName == site.name
-            if (count === 0 && site.name) {
-                try {
-                    const qByName = query(
-                        collection(db, EMPLOYEES_COLLECTION),
-                        where("isActive", "==", true),
-                        where("siteName", "==", site.name)
-                    );
-                    const snapByName = await getCountFromServer(qByName);
-                    count = snapByName.data().count;
-                } catch {
-                    // ignore index/permission error
-                }
-            }
-
-            counts[site.name] = count;
             counts[site.id] = count;
+            if (counts[site.name] === undefined) {
+                counts[site.name] = count;
+            }
         } catch (err) {
-            log.log("[getSiteHeadcounts] Headcount query failed/restricted for site:", site.name, err);
-            counts[site.name] = 0;
+            log.log("[getSiteHeadcounts] Headcount query failed/restricted for site:", site.id, err);
             counts[site.id] = 0;
+            if (counts[site.name] === undefined) {
+                counts[site.name] = 0;
+            }
         }
     });
 
@@ -4295,7 +4291,7 @@ export const getDashboardAnalytics = async (
     allowed?: { employees: boolean; leaves: boolean },
     allowedSiteIds?: string[]
 ): Promise<DashboardAnalytics> => {
-    // 1. Headcount by Site
+    // 1. Headcount by Site (keyed cleanly per site without emitting duplicate site.id keys or merging same-named sites)
     let headcountBySite: Record<string, number> = {};
     if (allowed?.employees !== false) {
         try {
@@ -4303,7 +4299,17 @@ export const getDashboardAnalytics = async (
             if (allowedSiteIds) {
                 filteredSites = sites.filter(s => allowedSiteIds.includes(s.id));
             }
-            headcountBySite = await getSiteHeadcounts(filteredSites, formSections);
+            const rawCounts = await getSiteHeadcounts(filteredSites, formSections);
+            const nameFreq = new Map<string, number>();
+            filteredSites.forEach(s => nameFreq.set(s.name, (nameFreq.get(s.name) || 0) + 1));
+            filteredSites.forEach(s => {
+                const label = (nameFreq.get(s.name) || 0) > 1 && s.location
+                    ? `${s.name} (${s.location})`
+                    : (nameFreq.get(s.name) || 0) > 1
+                        ? `${s.name} (${s.id.slice(0, 6)})`
+                        : s.name;
+                headcountBySite[label] = rawCounts[s.id] ?? 0;
+            });
         } catch (e) {
             log.log("[getDashboardAnalytics] Headcount by site query skipped/restricted:", e);
         }
